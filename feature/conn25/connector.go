@@ -30,12 +30,7 @@ func (c *connector) handleTransitIPRequest(n tailcfg.NodeView, peerV4 netip.Addr
 		return TransitIPResponse{Code: AddrFamilyMismatch, Message: addrFamilyMismatchMessage}
 	}
 
-	if routelimits.IsDisallowed(tipr.DestinationIP) {
-		return TransitIPResponse{Code: DisallowedDestination, Message: disallowedDestinationMessage}
-	}
-
-	// TODO(tailscale/corp#50542): remove this condition when we have a configurable check
-	if tipr.DestinationIP.IsPrivate() {
+	if c.destIsDisallowed(tipr.DestinationIP) {
 		return TransitIPResponse{Code: DisallowedDestination, Message: disallowedDestinationMessage}
 	}
 
@@ -121,7 +116,7 @@ type transitIPExpiryEntry struct {
 func (c *connector) realIPForTransitIPConnection(srcIP netip.Addr, transitIP netip.Addr) (netip.Addr, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.lookupAddrBySrcIPAndTransitIP(srcIP, transitIP)
+	return c.lookupAddrBySrcIPAndTransitIPLocked(srcIP, transitIP)
 }
 
 // transitIPInPool reports whether tip is within the transit IP pool of its
@@ -134,22 +129,60 @@ func (c *connector) transitIPInPool(tip netip.Addr) bool {
 	return ipSets.v6Transit != nil && ipSets.v6Transit.Contains(tip)
 }
 
-// packetFilterAllow returns true if the provided packet has a Src that is in
-// the configured transit IP range for this connector, false otherwise.
-func (c *connector) packetFilterAllow(p packet.Parsed) (bool, string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	ipSets := c.getIPSets()
-	if ipSets.v4Transit != nil && ipSets.v4Transit.Contains(p.Dst.Addr()) {
-		return true, packetFilterAllowReason
+func (c *connector) destIsDisallowed(dst netip.Addr) bool {
+	if routelimits.IsDisallowed(dst) || c.destinationInPools(dst) {
+		return true
 	}
-	if ipSets.v6Transit != nil && ipSets.v6Transit.Contains(p.Dst.Addr()) {
-		return true, packetFilterAllowReason
+	// TODO(tailscale/corp#50542): remove this condition when we have a configurable check
+	return dst.IsPrivate()
+}
+
+// destinationInPool reports whether dst is within one of the magic or transit IP pools,
+// of its address family, that this connector is configured with. Forwarding to such
+// an address would route back into conn25's own mapping layer rather than out to an app.
+func (c *connector) destinationInPools(dst netip.Addr) bool {
+	ipSets := c.getIPSets()
+	magic, transit := ipSets.v6Magic, ipSets.v6Transit
+	if dst.Unmap().Is4() {
+		magic, transit = ipSets.v4Magic, ipSets.v4Transit
+	}
+	return (magic != nil && magic.Contains(dst)) || (transit != nil && transit.Contains(dst))
+}
+
+// linkLocalAllow returns true if the provided packet has a Dst that is in
+// the configured transit IP range for this connector, false otherwise.
+//
+// It only exempts the packet from the filter's blanket drop of link-local
+// destinations; it does not accept it. Acceptance is
+// [connector.ingressAllow]'s decision, which a packet to a transit IP has to
+// get through either way.
+func (c *connector) linkLocalAllow(p packet.Parsed) (bool, string) {
+	if c.transitIPInPool(p.Dst.Addr()) {
+		return true, transitIPAllowReason
 	}
 	return false, ""
 }
 
-func (c *connector) lookupAddrBySrcIPAndTransitIP(srcIP, transitIP netip.Addr) (netip.Addr, bool) {
+// ingressAllow reports whether p, a packet arriving from a peer, may be
+// accepted by this connector. It may if it is addressed to an address in a
+// configured transit IP pool and carries a protocol the datapath can map.
+//
+// The protocol check matters because a transit IP is not an address this node
+// holds. Admitting a protocol [isSupportedProtocol] excludes would have
+// [datapathHandler.HandlePacketFromWireGuard] pass it through untouched, which
+// hands the host stack a packet addressed to something it has no route for.
+// Only the protocols the datapath can map have anywhere to go.
+func (c *connector) ingressAllow(p packet.Parsed) (bool, string) {
+	if !c.transitIPInPool(p.Dst.Addr()) || !isSupportedProtocol(p.IPProto) {
+		return false, ""
+	}
+	return true, transitIPAllowReason
+}
+
+// lookupAddrBySrcIPAndTransitIPLocked returns the real destination IP that the
+// peer at srcIP registered for transitIP, or (zero, false) if it registered
+// none. c.mu must be held.
+func (c *connector) lookupAddrBySrcIPAndTransitIPLocked(srcIP, transitIP netip.Addr) (netip.Addr, bool) {
 	m, ok := c.transitIPs[srcIP]
 	if !ok || m == nil {
 		return netip.Addr{}, false

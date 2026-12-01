@@ -4,7 +4,10 @@
 package conn25
 
 import (
+	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -12,6 +15,8 @@ import (
 	"net/netip"
 	"net/url"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +31,7 @@ import (
 	"tailscale.com/net/dns"
 	"tailscale.com/net/dns/resolver"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/routecheck"
 	"tailscale.com/net/tsdial"
 	"tailscale.com/net/tstun"
 	"tailscale.com/tailcfg"
@@ -52,6 +58,15 @@ func mustIPSetFromPrefix(s string) *netipx.IPSet {
 		panic(err)
 	}
 	return set
+}
+
+func mustValidDstToken(t *testing.T, c *connector, app string, dst netip.Addr) string {
+	return base64.StdEncoding.EncodeToString(mustMint(t, c, app, dst))
+}
+
+func withValidDstToken(t *testing.T, c *connector, tipr TransitIPRequest) TransitIPRequest {
+	tipr.Token = mustValidDstToken(t, c, tipr.App, tipr.DestinationIP)
+	return tipr
 }
 
 // TestHandleConnectorTransitIPRequest tests that if sent a
@@ -585,9 +600,10 @@ func TestHandleConnectorTransitIPRequest(t *testing.T) {
 			c := newConn25(logger.Discard)
 			c.reconfig(&config{
 				isConfigured: true,
-				appsByName: map[string]appctype.Conn25Attr{
+				appsByName: map[string]appctype.AppConnectorAttr{
 					appName: {
 						Name: appName,
+						Mode: appctype.MagicIP,
 					},
 				},
 				ipSets: ipSets{
@@ -605,6 +621,12 @@ func TestHandleConnectorTransitIPRequest(t *testing.T) {
 				}
 				if tt.missingPeerCap {
 					peerCap = nil
+				}
+
+				// add a valid token to each TransitIPRequest
+				for i := range req.TransitIPs {
+					tipr := &req.TransitIPs[i]
+					tipr.Token = mustValidDstToken(t, c.connector, tipr.App, tipr.DestinationIP)
 				}
 
 				resp := c.handleConnectorTransitIPRequest(peer, peerCap, req)
@@ -636,7 +658,7 @@ func TestHandleConnectorTransitIPRequest(t *testing.T) {
 								i, j, len(wantLookup))
 						}
 						pip, tip, wantDip := wantLookup[0], wantLookup[1], wantLookup[2]
-						gotDip, _ := c.connector.lookupAddrBySrcIPAndTransitIP(pip, tip)
+						gotDip, _ := c.connector.lookupAddrBySrcIPAndTransitIPLocked(pip, tip)
 						if gotDip != wantDip {
 							t.Errorf("wrong result on lookup[%d][%d] ([%v], [%v]): got [%v] expected [%v]",
 								i, j, pip, tip, gotDip, wantDip)
@@ -649,9 +671,9 @@ func TestHandleConnectorTransitIPRequest(t *testing.T) {
 }
 
 func TestReconfig(t *testing.T) {
-	rawCfg := `{"name":"app1","connectors":["tag:woo"],"domains":["example.com"]}`
+	rawCfg := `{"name":"app1","connectors":["tag:woo"],"domains":["example.com"],"mode":"magicip"}`
 	capMap := tailcfg.NodeCapMap{
-		nodecap.Cap(AppConnectorsExperimentalAttrName): []tailcfg.RawMessage{
+		nodecap.Cap(AppConnectorAttrName): []tailcfg.RawMessage{
 			tailcfg.RawMessage(rawCfg),
 		},
 		nodecap.Cap(AppConnectorsExperimentalIPPoolsAttrName): []tailcfg.RawMessage{
@@ -701,7 +723,7 @@ func TestConfigFromNodeView(t *testing.T) {
 	for _, tt := range []struct {
 		name               string
 		rawAppCfg          string
-		appCfg             []appctype.Conn25Attr
+		appCfg             []appctype.AppConnectorAttr
 		rawPoolsCfg        string
 		poolsCfg           []appctype.Conn25PoolsAttr
 		tags               []string
@@ -718,17 +740,17 @@ func TestConfigFromNodeView(t *testing.T) {
 		},
 		{
 			name: "bad-pool-config",
-			appCfg: []appctype.Conn25Attr{
-				{Name: "one", Domains: []string{"a.example.com"}, Connectors: []string{"tag:one"}},
+			appCfg: []appctype.AppConnectorAttr{
+				{Name: "one", Domains: []string{"a.example.com"}, Connectors: []string{"tag:one"}, Mode: appctype.MagicIP},
 			},
 			rawPoolsCfg: "bad",
 			wantErr:     true,
 		},
 		{
 			name: "simple",
-			appCfg: []appctype.Conn25Attr{
-				{Name: "one", Domains: []string{"a.example.com"}, Connectors: []string{"tag:one"}},
-				{Name: "two", Domains: []string{"b.example.com"}, Connectors: []string{"tag:two"}},
+			appCfg: []appctype.AppConnectorAttr{
+				{Name: "one", Domains: []string{"a.example.com"}, Connectors: []string{"tag:one"}, Mode: appctype.MagicIP},
+				{Name: "two", Domains: []string{"b.example.com"}, Connectors: []string{"tag:two"}, Mode: appctype.MagicIP},
 			},
 			rawPoolsCfg: "{}",
 			tags:        []string{"tag:one"},
@@ -740,12 +762,40 @@ func TestConfigFromNodeView(t *testing.T) {
 			wantSelfAppNames:   set.SetOf([]string{"one"}),
 		},
 		{
+			name: "old-and-new-implicit",
+			appCfg: []appctype.AppConnectorAttr{
+				{Name: "one", Domains: []string{"a.example.com"}, Connectors: []string{"tag:one"}, Mode: appctype.MagicIP},
+				{Name: "two", Domains: []string{"b.example.com"}, Connectors: []string{"tag:one"}},
+			},
+			rawPoolsCfg: "{}",
+			tags:        []string{"tag:one"},
+			wantAppsByDomain: map[dnsname.FQDN][]string{
+				"a.example.com.": {"one"},
+			},
+			wantAppsByWCDomain: map[dnsname.FQDN][]string{},
+			wantSelfAppNames:   set.SetOf([]string{"one"}),
+		},
+		{
+			name: "old-and-new-explicit",
+			appCfg: []appctype.AppConnectorAttr{
+				{Name: "one", Domains: []string{"a.example.com"}, Connectors: []string{"tag:one"}, Mode: appctype.MagicIP},
+				{Name: "two", Domains: []string{"b.example.com"}, Connectors: []string{"tag:one"}, Mode: appctype.Subnet},
+			},
+			rawPoolsCfg: "{}",
+			tags:        []string{"tag:one"},
+			wantAppsByDomain: map[dnsname.FQDN][]string{
+				"a.example.com.": {"one"},
+			},
+			wantAppsByWCDomain: map[dnsname.FQDN][]string{},
+			wantSelfAppNames:   set.SetOf([]string{"one"}),
+		},
+		{
 			name: "more-complex-with-connector-self-domains",
-			appCfg: []appctype.Conn25Attr{
-				{Name: "one", Domains: []string{"1.a.example.com", "1.b.example.com"}, Connectors: []string{"tag:one", "tag:onea"}},
-				{Name: "two", Domains: []string{"2.b.example.com", "2.c.example.com"}, Connectors: []string{"tag:two", "tag:twoa"}},
-				{Name: "three", Domains: []string{"1.b.example.com", "1.c.example.com"}, Connectors: []string{}},
-				{Name: "four", Domains: []string{"4.b.example.com", "4.d.example.com"}, Connectors: []string{"tag:four"}},
+			appCfg: []appctype.AppConnectorAttr{
+				{Name: "one", Domains: []string{"1.a.example.com", "1.b.example.com"}, Connectors: []string{"tag:one", "tag:onea"}, Mode: appctype.MagicIP},
+				{Name: "two", Domains: []string{"2.b.example.com", "2.c.example.com"}, Connectors: []string{"tag:two", "tag:twoa"}, Mode: appctype.MagicIP},
+				{Name: "three", Domains: []string{"1.b.example.com", "1.c.example.com"}, Connectors: []string{}, Mode: appctype.MagicIP},
+				{Name: "four", Domains: []string{"4.b.example.com", "4.d.example.com"}, Connectors: []string{"tag:four"}, Mode: appctype.MagicIP},
 			},
 			rawPoolsCfg: "{}",
 			tags:        []string{"tag:onea", "tag:four", "tag:unrelated"},
@@ -763,9 +813,9 @@ func TestConfigFromNodeView(t *testing.T) {
 		},
 		{
 			name: "eligible-connector-no-matching-tag-no-self-domains",
-			appCfg: []appctype.Conn25Attr{
-				{Name: "one", Domains: []string{"a.example.com"}, Connectors: []string{"tag:one"}},
-				{Name: "two", Domains: []string{"b.example.com"}, Connectors: []string{"tag:two"}},
+			appCfg: []appctype.AppConnectorAttr{
+				{Name: "one", Domains: []string{"a.example.com"}, Connectors: []string{"tag:one"}, Mode: appctype.MagicIP},
+				{Name: "two", Domains: []string{"b.example.com"}, Connectors: []string{"tag:two"}, Mode: appctype.MagicIP},
 			},
 			rawPoolsCfg: "{}",
 			tags:        []string{"tag:unrelated"},
@@ -777,9 +827,9 @@ func TestConfigFromNodeView(t *testing.T) {
 		},
 		{
 			name: "wildcard-collapse-and-deduplication",
-			appCfg: []appctype.Conn25Attr{
-				{Name: "one", Domains: []string{"*.example.com", "example.com"}, Connectors: []string{"tag:one"}},
-				{Name: "two", Domains: []string{"example.com", "sub.example.com"}, Connectors: []string{"tag:two"}},
+			appCfg: []appctype.AppConnectorAttr{
+				{Name: "one", Domains: []string{"*.example.com", "example.com"}, Connectors: []string{"tag:one"}, Mode: appctype.MagicIP},
+				{Name: "two", Domains: []string{"example.com", "sub.example.com"}, Connectors: []string{"tag:two"}, Mode: appctype.MagicIP},
 			},
 			rawPoolsCfg: "{}",
 			tags:        []string{"tag:one", "tag:two"},
@@ -797,8 +847,8 @@ func TestConfigFromNodeView(t *testing.T) {
 			// domain and the app name must appear exactly once in appNamesByDomain,
 			// not once per case variant.
 			name: "case-variant-exact-domains-deduplicated-within-app",
-			appCfg: []appctype.Conn25Attr{
-				{Name: "one", Domains: []string{"EXAMPLE.com", "example.COM", "Example.COM"}, Connectors: []string{"tag:one"}},
+			appCfg: []appctype.AppConnectorAttr{
+				{Name: "one", Domains: []string{"EXAMPLE.com", "example.COM", "Example.COM"}, Connectors: []string{"tag:one"}, Mode: appctype.MagicIP},
 			},
 			rawPoolsCfg: "{}",
 			tags:        []string{"tag:one"},
@@ -812,8 +862,8 @@ func TestConfigFromNodeView(t *testing.T) {
 			// Same as above but for wildcard domains: *.EXAMPLE.com and *.example.COM
 			// must collapse to a single entry in appNamesByWCDomain.
 			name: "case-variant-wildcard-domains-deduplicated-within-app",
-			appCfg: []appctype.Conn25Attr{
-				{Name: "one", Domains: []string{"*.EXAMPLE.com", "*.example.COM"}, Connectors: []string{"tag:one"}},
+			appCfg: []appctype.AppConnectorAttr{
+				{Name: "one", Domains: []string{"*.EXAMPLE.com", "*.example.COM"}, Connectors: []string{"tag:one"}, Mode: appctype.MagicIP},
 			},
 			rawPoolsCfg:        "{}",
 			tags:               []string{"tag:one"},
@@ -823,8 +873,8 @@ func TestConfigFromNodeView(t *testing.T) {
 		},
 		{
 			name: "too-many-pools",
-			appCfg: []appctype.Conn25Attr{
-				{Name: "one", Domains: []string{"a.example.com"}, Connectors: []string{"tag:one"}},
+			appCfg: []appctype.AppConnectorAttr{
+				{Name: "one", Domains: []string{"a.example.com"}, Connectors: []string{"tag:one"}, Mode: appctype.MagicIP},
 			},
 			poolsCfg: []appctype.Conn25PoolsAttr{
 				{},
@@ -843,7 +893,7 @@ func TestConfigFromNodeView(t *testing.T) {
 				poolsCfg = getRawMessages(t, tt.poolsCfg)
 			}
 			capMap := tailcfg.NodeCapMap{
-				nodecap.Cap(AppConnectorsExperimentalAttrName):        appCfg,
+				nodecap.Cap(AppConnectorAttrName):                     appCfg,
 				nodecap.Cap(AppConnectorsExperimentalIPPoolsAttrName): poolsCfg,
 			}
 			sn := (&tailcfg.Node{
@@ -871,12 +921,12 @@ func TestConfigFromNodeView(t *testing.T) {
 func TestGetAppsForDomainName(t *testing.T) {
 	defaultSN := makeSelfNode(
 		t,
-		[]appctype.Conn25Attr{
-			{Name: "one", Domains: []string{"*.example.com", "example.com"}, Connectors: []string{"tag:one"}},
-			{Name: "two", Domains: []string{"sub.example.com", "example.com"}, Connectors: []string{"tag:two"}},
-			{Name: "three", Domains: []string{"*.sub.example.com"}, Connectors: []string{"tag:three"}},
-			{Name: "four", Domains: []string{"a.sub.example.com"}, Connectors: []string{"tag:four"}},
-			{Name: "self-routed", Domains: []string{"*.wildcard.com", "exact-match.com"}, Connectors: []string{"tag:self-routed"}},
+		[]appctype.AppConnectorAttr{
+			{Name: "one", Domains: []string{"*.example.com", "example.com"}, Connectors: []string{"tag:one"}, Mode: appctype.MagicIP},
+			{Name: "two", Domains: []string{"sub.example.com", "example.com"}, Connectors: []string{"tag:two"}, Mode: appctype.MagicIP},
+			{Name: "three", Domains: []string{"*.sub.example.com"}, Connectors: []string{"tag:three"}, Mode: appctype.MagicIP},
+			{Name: "four", Domains: []string{"a.sub.example.com"}, Connectors: []string{"tag:four"}, Mode: appctype.MagicIP},
+			{Name: "self-routed", Domains: []string{"*.wildcard.com", "exact-match.com"}, Connectors: []string{"tag:self-routed"}, Mode: appctype.MagicIP},
 		},
 		appctype.Conn25PoolsAttr{},
 		[]string{"tag:self-routed"},
@@ -972,7 +1022,7 @@ func TestGetAppsForDomainName(t *testing.T) {
 	}
 }
 
-func makeSelfNode(t *testing.T, attrs []appctype.Conn25Attr, pools appctype.Conn25PoolsAttr, tags []string) tailcfg.NodeView {
+func makeSelfNode(t *testing.T, attrs []appctype.AppConnectorAttr, pools appctype.Conn25PoolsAttr, tags []string) tailcfg.NodeView {
 	t.Helper()
 	cfg := make([]tailcfg.RawMessage, 0, len(attrs))
 	for i, attr := range attrs {
@@ -987,7 +1037,7 @@ func makeSelfNode(t *testing.T, attrs []appctype.Conn25Attr, pools appctype.Conn
 		t.Fatalf("unexpected error marshaling pools in test setup: %v", err)
 	}
 	capMap := tailcfg.NodeCapMap{
-		nodecap.Cap(AppConnectorsExperimentalAttrName):        cfg,
+		nodecap.Cap(AppConnectorAttrName):                     cfg,
 		nodecap.Cap(AppConnectorsExperimentalIPPoolsAttrName): {tailcfg.RawMessage(poolsBytes)},
 	}
 
@@ -1181,6 +1231,7 @@ var testConnectorPeer = (&tailcfg.Node{
 	Addresses: []netip.Prefix{netip.PrefixFrom(testConnectorAddr, testConnectorAddr.BitLen())},
 	Hostinfo:  (&tailcfg.Hostinfo{AppConnector: opt.NewBool(true)}).View(),
 	Online:    new(true),
+	Key:       key.NodePublicFromRaw32(mem.B([]byte{0: 0xff, 31: 0x63})),
 }).View()
 
 var nodeViewComparer = cmp.Comparer(func(a, b tailcfg.NodeView) bool {
@@ -1192,11 +1243,12 @@ var nodeViewComparer = cmp.Comparer(func(a, b tailcfg.NodeView) bool {
 
 func testPeerAPIDoHMeta(t *testing.T, connectorAddr netip.Addr, appName string, tokens map[netip.Addr]string) *resolver.DoHMetadata {
 	t.Helper()
-	u, err := url.Parse(fmt.Sprintf(
-		"http://%s/dns-query?app=%s",
-		netip.AddrPortFrom(connectorAddr, 1234),
-		url.QueryEscape(appName),
-	),
+	u, err := url.Parse(
+		fmt.Sprintf(
+			"http://%s/dns-query?app=%s",
+			netip.AddrPortFrom(connectorAddr, 1234),
+			url.QueryEscape(appName),
+		),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -1466,10 +1518,11 @@ func TestMapDNSResponseAssignsAddrs(t *testing.T) {
 			} else {
 				dnsResp = makeV6DNSResponse(t, tt.domain, tt.v6Addrs)
 			}
-			sn := makeSelfNode(t, []appctype.Conn25Attr{{
+			sn := makeSelfNode(t, []appctype.AppConnectorAttr{{
 				Name:       "app1",
 				Connectors: []string{"tag:woo"},
 				Domains:    tt.appDomains,
+				Mode:       appctype.MagicIP,
 			}}, arbitraryPools, tt.selfTags)
 
 			c := newConn25(logger.Discard)
@@ -1489,7 +1542,7 @@ func TestMapDNSResponseAssignsAddrs(t *testing.T) {
 				tt.wantByMagicIP,
 				c.client.assignments.byMagicIP,
 				cmp.AllowUnexported(addrs{}, connectorAddr{}),
-				cmpopts.IgnoreFields(addrs{}, "expiresAt"),
+				cmpopts.IgnoreFields(addrs{}, "expiresAt", "generation"),
 				cmpopts.EquateComparable(netip.Addr{}),
 				nodeViewComparer,
 			); diff != "" {
@@ -1503,10 +1556,11 @@ func TestMapDNSResponseSetsExpiryBasedOnTTL(t *testing.T) {
 	configuredDomain := "example.com"
 	domainName := configuredDomain + "."
 	dnsMessageName := dnsmessage.MustNewName(domainName)
-	sn := makeSelfNode(t, []appctype.Conn25Attr{{
+	sn := makeSelfNode(t, []appctype.AppConnectorAttr{{
 		Name:       "app1",
 		Connectors: []string{"tag:woo"},
 		Domains:    []string{configuredDomain},
+		Mode:       appctype.MagicIP,
 	}}, arbitraryPools, nil)
 
 	c := newConn25(logger.Discard)
@@ -1604,10 +1658,11 @@ func TestMapDNSResponsePreservesTTL(t *testing.T) {
 	configuredDomain := "example.com"
 	domainName := configuredDomain + "."
 	dnsMessageName := dnsmessage.MustNewName(domainName)
-	sn := makeSelfNode(t, []appctype.Conn25Attr{{
+	sn := makeSelfNode(t, []appctype.AppConnectorAttr{{
 		Name:       "app1",
 		Connectors: []string{"tag:connector"},
 		Domains:    []string{configuredDomain},
+		Mode:       appctype.MagicIP,
 	}}, arbitraryPools, nil)
 	cfg := mustConfig(t, sn)
 
@@ -1849,6 +1904,75 @@ func newTestSafeBackend(t *testing.T) *testSafeBackend {
 
 func (b *testSafeBackend) Sys() *tsd.System { return b.sys }
 
+// TestShutdownDropsLateDNSResponse covers the shutdown ordering in
+// [ipnlocal.LocalBackend]: the extension host is shut down before the engine is
+// closed, and nothing unregisters the hooks that installHooks set on the DNS
+// manager and the tun device. So a DNS response can still reach mapDNSResponse
+// after Shutdown has returned, and that path sends on client.addrsCh. The
+// assignment has to be refused rather than queued for a sendLoop that is gone,
+// and refusing it must not panic the way closing the channel would.
+func TestShutdownDropsLateDNSResponse(t *testing.T) {
+	ext := &extension{
+		conn25:  newConn25(logger.Discard),
+		backend: newTestSafeBackend(t),
+	}
+	if err := ext.Init(&testHost{
+		nb:                &testNodeBackend{peers: []tailcfg.NodeView{testConnectorPeer}},
+		prefs:             testPrefsNotConnector,
+		authReconfigAsync: func() {},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ext.conn25.reconfig(mustConfig(t, makeSelfNode(t, []appctype.AppConnectorAttr{{
+		Name:       testAppName,
+		Connectors: []string{"tag:woo"},
+		Domains:    []string{"example.com"},
+		Mode:       appctype.MagicIP,
+	}}, arbitraryPools, nil)))
+
+	if err := ext.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A DNS response that the resolver was already handling when the extension
+	// shut down. This panics with "send on closed channel" if Shutdown closes
+	// the send queue instead of shutting it down from the sending side.
+	out := ext.mapDNSResponse(makeDNSResponse(t, "example.com.", []*dnsmessage.AResource{{A: [4]byte{1, 0, 0, 0}}}))
+
+	// The query can't be answered with a magic IP that no connector will ever
+	// hear about, so it servfails.
+	var p dnsmessage.Parser
+	hdr, err := p.Start(out)
+	if err != nil {
+		t.Fatalf("parsing mapped response: %v", err)
+	}
+	if hdr.RCode != dnsmessage.RCodeServerFailure {
+		t.Errorf("RCode after shutdown: got %v, want %v", hdr.RCode, dnsmessage.RCodeServerFailure)
+	}
+
+	c := ext.conn25.client
+	if got := len(c.assignments.byMagicIP); got != 0 {
+		t.Errorf("want no assignments after shutdown, got %d", got)
+	}
+	if got := len(c.addrsCh); got != 0 {
+		t.Errorf("want nothing queued after shutdown, got %d queued assignments", got)
+	}
+	// The refused reservation has to roll back, not leak its addresses.
+	if got := c.v4MagicIPPool.inUseCount(); got != 0 {
+		t.Errorf("magic pool has %d addresses in use after shutdown, want 0", got)
+	}
+	if got := c.v4TransitIPPool.inUseCount(); got != 0 {
+		t.Errorf("transit pool has %d addresses in use after shutdown, want 0", got)
+	}
+
+	// The profile state change hook is still registered too, and must not
+	// bring the client back to life.
+	c.reset()
+	if _, err := c.reserveAddresses(testAppName, "example.com.", netip.MustParseAddr("1.0.0.0"), 10, testConnectorPeer, ""); !errors.Is(err, errClientShutdown) {
+		t.Errorf("reserveAddresses after reset: got %v, want errClientShutdown", err)
+	}
+}
+
 // TestAddressAssignmentIsHandled tests that after enqueueAddress has been called
 // we handle the assignment asynchronously by:
 //   - making a peerapi request to a peer.
@@ -1918,10 +2042,11 @@ func TestAddressAssignmentIsHandled(t *testing.T) {
 	}
 	defer ext.Shutdown()
 
-	sn := makeSelfNode(t, []appctype.Conn25Attr{{
+	sn := makeSelfNode(t, []appctype.AppConnectorAttr{{
 		Name:       "app1",
 		Connectors: []string{"tag:woo"},
 		Domains:    []string{"example.com"},
+		Mode:       appctype.MagicIP,
 	}}, appctype.Conn25PoolsAttr{}, []string{})
 
 	cfg := mustConfig(t, sn)
@@ -1941,7 +2066,7 @@ func TestAddressAssignmentIsHandled(t *testing.T) {
 	if err := ext.conn25.client.assignments.insert(as); err != nil {
 		t.Fatalf("error inserting address assignments: %v", err)
 	}
-	ext.conn25.client.enqueueAddressAssignment(as)
+	ext.conn25.client.enqueueAddressAssignmentForTest(as)
 
 	select {
 	case got := <-received:
@@ -1968,6 +2093,121 @@ func TestAddressAssignmentIsHandled(t *testing.T) {
 	case <-authReconfigAsyncCalled:
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for AuthReconfigAsync to be called")
+	}
+}
+
+// TestHandleAddressAssignmentDropsStaleGeneration covers the check at the top
+// of handleAddressAssignment: an assignment that a [client.reset] invalidated
+// while it was still queued never reaches a connector at all. The same
+// assignment is handled twice, once before the reset as a control and once after it.
+func TestHandleAddressAssignmentDropsStaleGeneration(t *testing.T) {
+	var expectStale atomic.Bool
+	received := make(chan ConnectorTransitIPRequest, 1)
+	connectorPeerAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if expectStale.Load() {
+			t.Error("an address assignment from before the reset was sent to the connector")
+			http.Error(w, "stale assignment", http.StatusInternalServerError)
+			return
+		}
+		var req ConnectorTransitIPRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
+		}
+		received <- req
+		json.NewEncoder(w).Encode(ConnectorTransitIPResponse{
+			TransitIPs: []TransitIPResponse{{Code: OK}},
+		})
+	}))
+	defer connectorPeerAPI.Close()
+
+	connectorPeer := (&tailcfg.Node{
+		ID:       tailcfg.NodeID(1),
+		Tags:     []string{"tag:woo"},
+		Hostinfo: (&tailcfg.Hostinfo{AppConnector: opt.NewBool(true)}).View(),
+		Key:      key.NodePublicFromRaw32(mem.B([]byte{0: 0xff, 1: 0xff, 31: 0x01})),
+		Online:   new(true),
+	}).View()
+
+	ext := &extension{
+		conn25:  newConn25(logger.Discard),
+		backend: newTestSafeBackend(t),
+	}
+	authReconfigAsyncCalled := make(chan struct{}, 1)
+	if err := ext.Init(&testHost{
+		nb: &testNodeBackend{
+			peers:       []tailcfg.NodeView{connectorPeer},
+			peerAPIURLs: map[tailcfg.NodeID]string{connectorPeer.ID(): connectorPeerAPI.URL},
+		},
+		prefs: testPrefsNotConnector,
+		authReconfigAsync: func() {
+			authReconfigAsyncCalled <- struct{}{}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer ext.Shutdown()
+
+	sn := makeSelfNode(t, []appctype.AppConnectorAttr{{
+		Name:       "app1",
+		Connectors: []string{"tag:woo"},
+		Domains:    []string{"example.com"},
+		Mode:       appctype.MagicIP,
+	}}, appctype.Conn25PoolsAttr{}, []string{})
+	ext.conn25.reconfig(mustConfig(t, sn))
+
+	// Build the assignment by hand rather than reserving one, so that it never
+	// goes through addrsCh and sendLoop can't race us for it. That means
+	// stamping the generation ourselves, the way reserveAddresses would have.
+	c := ext.conn25.client
+	as := &addrs{
+		dst:        netip.MustParseAddr("1.2.3.4"),
+		magic:      netip.MustParseAddr("100.64.0.0"),
+		generation: c.currentGeneration(),
+		connectorAddr: connectorAddr{
+			transit: netip.MustParseAddr("169.254.0.1"),
+			node:    connectorPeer,
+			token:   "test-token",
+		},
+		domain: "example.com.",
+		app:    "app1",
+	}
+	if err := c.assignments.insert(as); err != nil {
+		t.Fatalf("error inserting address assignment: %v", err)
+	}
+
+	// Control: at the current generation the assignment is sent and applied.
+	if err := ext.handleAddressAssignment(context.Background(), *as); err != nil {
+		t.Fatalf("handling a current address assignment: %v", err)
+	}
+	select {
+	case <-received:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for connector to receive request")
+	}
+	select {
+	case <-authReconfigAsyncCalled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for AuthReconfigAsync to be called")
+	}
+	if _, ok := c.lookupTransitIPsByConnID(connectorPeer.ID()); !ok {
+		t.Fatal("control assignment did not register a transit IP for the connector")
+	}
+
+	// After a reset the same assignment is stale: no request, no mapping, and
+	// no error for sendLoop to surface.
+	expectStale.Store(true)
+	c.reset()
+	if err := ext.handleAddressAssignment(context.Background(), *as); err != nil {
+		t.Errorf("handling an assignment from before the reset: got error %v, want nil", err)
+	}
+	if _, ok := c.lookupTransitIPsByConnID(connectorPeer.ID()); ok {
+		t.Error("connector from before the reset got transit IPs registered")
+	}
+	select {
+	case <-authReconfigAsyncCalled:
+		t.Error("AuthReconfigAsync called for an assignment from before the reset")
+	default:
 	}
 }
 
@@ -2048,10 +2288,11 @@ func TestMapDNSResponseRewritesResponses(t *testing.T) {
 	configuredDomain := "example.com"
 	domainName := configuredDomain + "."
 	dnsMessageName := dnsmessage.MustNewName(domainName)
-	sn := makeSelfNode(t, []appctype.Conn25Attr{{
+	sn := makeSelfNode(t, []appctype.AppConnectorAttr{{
 		Name:       "app1",
 		Connectors: []string{"tag:connector"},
 		Domains:    []string{configuredDomain},
+		Mode:       appctype.MagicIP,
 	}}, appctype.Conn25PoolsAttr{
 		V4MagicIPPool:   []netipx.IPRange{v4RangeFrom("0", "10")},
 		V4TransitIPPool: []netipx.IPRange{v4RangeFrom("40", "50")},
@@ -2115,14 +2356,6 @@ func TestMapDNSResponseRewritesResponses(t *testing.T) {
 		{A: netip.MustParseAddr("5.6.7.8").As4()},
 	})
 
-	nonINETQuestionResp := makeDNSResponseForSections(t, []dnsmessage.Question{
-		{
-			Name:  dnsMessageName,
-			Type:  dnsmessage.TypeA,
-			Class: dnsmessage.ClassCHAOS,
-		},
-	}, nil, nil)
-
 	for _, tt := range []struct {
 		name     string
 		toMap    *resolver.Response
@@ -2156,18 +2389,6 @@ func TestMapDNSResponseRewritesResponses(t *testing.T) {
 				[]netip.Addr{
 					netip.MustParseAddr("2606:4700::6812:100"),
 					netip.MustParseAddr("2606:4700::6812:101"),
-				},
-			),
-		},
-		{
-			name: "ipv6-4in6-answer-dropped",
-			toMap: makeV6DNSResponse(t, domainName, []*dnsmessage.AAAAResource{
-				{AAAA: netip.MustParseAddr("::ffff:1.2.3.4").As16()},
-				{AAAA: netip.MustParseAddr("2606:4700::6812:1a78").As16()},
-			}),
-			assertFx: assertParsesToAnswers(
-				[]netip.Addr{
-					netip.MustParseAddr("2606:4700::6812:100"),
 				},
 			),
 		},
@@ -2229,36 +2450,6 @@ func TestMapDNSResponseRewritesResponses(t *testing.T) {
 			assertFx: assertServFail,
 		},
 		{
-			name:     "not-inet-question",
-			toMap:    nonINETQuestionResp,
-			assertFx: assertBytes(nonINETQuestionResp.Bs),
-		},
-		{
-			name: "not-inet-answer",
-			toMap: makeDNSResponseForSections(
-				t,
-				[]dnsmessage.Question{
-					{
-						Name:  dnsMessageName,
-						Type:  dnsmessage.TypeA,
-						Class: dnsmessage.ClassINET,
-					},
-				},
-				[]dnsmessage.Resource{
-					{
-						Header: dnsmessage.ResourceHeader{
-							Name:  dnsMessageName,
-							Type:  dnsmessage.TypeA,
-							Class: dnsmessage.ClassCHAOS,
-						},
-						Body: &dnsmessage.AResource{A: netip.MustParseAddr("1.2.3.4").As4()},
-					},
-				},
-				nil,
-			),
-			assertFx: assertParsesToAnswers(nil),
-		},
-		{
 			name: "answer-domain-mismatch",
 			toMap: makeDNSResponseForSections(
 				t,
@@ -2282,72 +2473,6 @@ func TestMapDNSResponseRewritesResponses(t *testing.T) {
 				nil,
 			),
 			assertFx: assertParsesToAnswers(nil),
-		},
-		{
-			name: "answer-type-mismatch-want-v4",
-			toMap: makeDNSResponseForSections(
-				t,
-				[]dnsmessage.Question{
-					{
-						Name:  dnsMessageName,
-						Type:  dnsmessage.TypeA,
-						Class: dnsmessage.ClassINET,
-					},
-				},
-				[]dnsmessage.Resource{
-					{
-						Header: dnsmessage.ResourceHeader{
-							Name:  dnsMessageName,
-							Type:  dnsmessage.TypeAAAA,
-							Class: dnsmessage.ClassINET,
-						},
-						Body: &dnsmessage.AAAAResource{AAAA: netip.MustParseAddr("1.2.3.4").As16()},
-					},
-					{
-						Header: dnsmessage.ResourceHeader{
-							Name:  dnsMessageName,
-							Type:  dnsmessage.TypeA,
-							Class: dnsmessage.ClassINET,
-						},
-						Body: &dnsmessage.AResource{A: netip.MustParseAddr("5.6.7.8").As4()},
-					},
-				},
-				nil,
-			),
-			assertFx: assertParsesToAnswers([]netip.Addr{netip.MustParseAddr("100.64.0.0")}),
-		},
-		{
-			name: "answer-type-mismatch-want-v6",
-			toMap: makeDNSResponseForSections(
-				t,
-				[]dnsmessage.Question{
-					{
-						Name:  dnsMessageName,
-						Type:  dnsmessage.TypeAAAA,
-						Class: dnsmessage.ClassINET,
-					},
-				},
-				[]dnsmessage.Resource{
-					{
-						Header: dnsmessage.ResourceHeader{
-							Name:  dnsMessageName,
-							Type:  dnsmessage.TypeAAAA,
-							Class: dnsmessage.ClassINET,
-						},
-						Body: &dnsmessage.AAAAResource{AAAA: netip.MustParseAddr("2606:4700::6812:1a78").As16()},
-					},
-					{
-						Header: dnsmessage.ResourceHeader{
-							Name:  dnsMessageName,
-							Type:  dnsmessage.TypeA,
-							Class: dnsmessage.ClassINET,
-						},
-						Body: &dnsmessage.AResource{A: netip.MustParseAddr("5.6.7.8").As4()},
-					},
-				},
-				nil,
-			),
-			assertFx: assertParsesToAnswers([]netip.Addr{netip.MustParseAddr("2606:4700::6812:100")}),
 		},
 		{
 			name: "cname-resolves-to-magic-ip",
@@ -2488,41 +2613,6 @@ func TestMapDNSResponseRewritesResponses(t *testing.T) {
 			assertFx: assertParsesToAnswers([]netip.Addr{netip.MustParseAddr("100.64.0.0")}),
 		},
 		{
-			name: "cname-has-loop",
-			toMap: makeDNSResponseForSections(
-				t,
-				[]dnsmessage.Question{{Name: dnsMessageName, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}},
-				[]dnsmessage.Resource{
-					{
-						Header: dnsmessage.ResourceHeader{
-							Name:  dnsMessageName,
-							Type:  dnsmessage.TypeCNAME,
-							Class: dnsmessage.ClassINET,
-						},
-						Body: &dnsmessage.CNAMEResource{CNAME: dnsmessage.MustNewName("a.example.com.")},
-					},
-					{
-						Header: dnsmessage.ResourceHeader{
-							Name:  dnsmessage.MustNewName("a.example.com."),
-							Type:  dnsmessage.TypeCNAME,
-							Class: dnsmessage.ClassINET,
-						},
-						Body: &dnsmessage.CNAMEResource{CNAME: dnsMessageName},
-					},
-					{
-						Header: dnsmessage.ResourceHeader{
-							Name:  dnsmessage.MustNewName("z.example.com."),
-							Type:  dnsmessage.TypeA,
-							Class: dnsmessage.ClassINET,
-						},
-						Body: &dnsmessage.AResource{A: netip.MustParseAddr("1.2.3.4").As4()},
-					},
-				},
-				nil,
-			),
-			assertFx: assertParsesToAnswers(nil),
-		},
-		{
 			name: "https-record-strips-address-hints",
 			toMap: makeDNSResponseForAllSections(
 				t,
@@ -2601,10 +2691,11 @@ func TestMapDNSResponseRewritesResponses(t *testing.T) {
 func TestMapDNSResponseDropsUnhandledTypes(t *testing.T) {
 	configuredDomain := "example.com"
 	dnsMessageName := dnsmessage.MustNewName(configuredDomain + ".")
-	sn := makeSelfNode(t, []appctype.Conn25Attr{{
+	sn := makeSelfNode(t, []appctype.AppConnectorAttr{{
 		Name:       "app1",
 		Connectors: []string{"tag:connector"},
 		Domains:    []string{configuredDomain},
+		Mode:       appctype.MagicIP,
 	}}, arbitraryPools, []string{})
 	cfg := mustConfig(t, sn)
 
@@ -2667,10 +2758,11 @@ func TestMapDNSResponseWritesThroughNonAddressTypes(t *testing.T) {
 	configuredDomain := "example.com"
 	dnsMessageName := dnsmessage.MustNewName(configuredDomain + ".")
 	targetName := dnsmessage.MustNewName("target.example.net.")
-	sn := makeSelfNode(t, []appctype.Conn25Attr{{
+	sn := makeSelfNode(t, []appctype.AppConnectorAttr{{
 		Name:       "app1",
 		Connectors: []string{"tag:connector"},
 		Domains:    []string{configuredDomain},
+		Mode:       appctype.MagicIP,
 	}}, arbitraryPools, []string{})
 	cfg := mustConfig(t, sn)
 
@@ -2788,10 +2880,11 @@ func TestMapDNSResponseStoresConnectorAndToken(t *testing.T) {
 	const domain = "example.com."
 	ipOne := netip.MustParseAddr("1.0.0.1")
 	ipTwo := netip.MustParseAddr("1.0.0.2")
-	sn := makeSelfNode(t, []appctype.Conn25Attr{{
+	sn := makeSelfNode(t, []appctype.AppConnectorAttr{{
 		Name:       testAppName,
 		Connectors: []string{"tag:woo"},
 		Domains:    []string{"example.com"},
+		Mode:       appctype.MagicIP,
 	}}, arbitraryPools, nil)
 
 	c := newConn25(logger.Discard)
@@ -2842,10 +2935,11 @@ func TestMapDNSResponseStoresConnectorAndToken(t *testing.T) {
 func TestMapDNSResponseUpdatesToken(t *testing.T) {
 	const domain = "example.com."
 	dst := netip.MustParseAddr("1.0.0.1")
-	sn := makeSelfNode(t, []appctype.Conn25Attr{{
+	sn := makeSelfNode(t, []appctype.AppConnectorAttr{{
 		Name:       testAppName,
 		Connectors: []string{"tag:woo"},
 		Domains:    []string{"example.com"},
+		Mode:       appctype.MagicIP,
 	}}, arbitraryPools, nil)
 
 	c := newConn25(logger.Discard)
@@ -2921,10 +3015,11 @@ func TestMapDNSResponseUpdatesToken(t *testing.T) {
 func TestMapDNSResponsePassesThroughUnattributableResponses(t *testing.T) {
 	const domain = "example.com."
 	dst := netip.MustParseAddr("1.0.0.1")
-	sn := makeSelfNode(t, []appctype.Conn25Attr{{
+	sn := makeSelfNode(t, []appctype.AppConnectorAttr{{
 		Name:       testAppName,
 		Connectors: []string{"tag:woo"},
 		Domains:    []string{"example.com"},
+		Mode:       appctype.MagicIP,
 	}}, arbitraryPools, nil)
 
 	for _, tt := range []struct {
@@ -3040,16 +3135,18 @@ func TestHandleAddressAssignmentStoresTransitIPs(t *testing.T) {
 	}
 	defer ext.Shutdown()
 
-	sn := makeSelfNode(t, []appctype.Conn25Attr{
+	sn := makeSelfNode(t, []appctype.AppConnectorAttr{
 		{
 			Name:       "app1",
 			Connectors: []string{"tag:woo"},
 			Domains:    []string{"woo.example.com"},
+			Mode:       appctype.MagicIP,
 		},
 		{
 			Name:       "app2",
 			Connectors: []string{"tag:hoo"},
 			Domains:    []string{"hoo.example.com"},
+			Mode:       appctype.MagicIP,
 		},
 	}, appctype.Conn25PoolsAttr{}, []string{})
 
@@ -3057,7 +3154,7 @@ func TestHandleAddressAssignmentStoresTransitIPs(t *testing.T) {
 	ext.conn25.reconfig(cfg)
 
 	type lookup struct {
-		connKey     key.NodePublic
+		connID      tailcfg.NodeID
 		expectedIPs []netip.Prefix
 		expectedOk  bool
 	}
@@ -3088,14 +3185,14 @@ func TestHandleAddressAssignmentStoresTransitIPs(t *testing.T) {
 			},
 			lookups: []lookup{
 				{
-					connKey: connectorPeers[0].Key(),
+					connID: connectorPeers[0].ID(),
 					expectedIPs: []netip.Prefix{
 						transitIPs[0],
 					},
 					expectedOk: true,
 				},
 				{
-					connKey:     connectorPeers[1].Key(),
+					connID:      connectorPeers[1].ID(),
 					expectedIPs: nil,
 					expectedOk:  false,
 				},
@@ -3115,7 +3212,7 @@ func TestHandleAddressAssignmentStoresTransitIPs(t *testing.T) {
 			},
 			lookups: []lookup{
 				{
-					connKey: connectorPeers[0].Key(),
+					connID: connectorPeers[0].ID(),
 					expectedIPs: []netip.Prefix{
 						transitIPs[0],
 						transitIPs[1],
@@ -3138,7 +3235,7 @@ func TestHandleAddressAssignmentStoresTransitIPs(t *testing.T) {
 			},
 			lookups: []lookup{
 				{
-					connKey: connectorPeers[0].Key(),
+					connID: connectorPeers[0].ID(),
 					expectedIPs: []netip.Prefix{
 						transitIPs[0],
 						transitIPs[1],
@@ -3146,7 +3243,7 @@ func TestHandleAddressAssignmentStoresTransitIPs(t *testing.T) {
 					expectedOk: true,
 				},
 				{
-					connKey: connectorPeers[1].Key(),
+					connID: connectorPeers[1].ID(),
 					expectedIPs: []netip.Prefix{
 						transitIPs[2],
 					},
@@ -3163,7 +3260,7 @@ func TestHandleAddressAssignmentStoresTransitIPs(t *testing.T) {
 			if err := ext.conn25.client.assignments.insert(tt.as); err != nil {
 				t.Fatalf("error inserting address assignment: %v", err)
 			}
-			if err := ext.conn25.client.enqueueAddressAssignment(tt.as); err != nil {
+			if err := ext.conn25.client.enqueueAddressAssignmentForTest(tt.as); err != nil {
 				t.Fatalf("error enqueuing address assignment: %v", err)
 			}
 			select {
@@ -3174,11 +3271,10 @@ func TestHandleAddressAssignmentStoresTransitIPs(t *testing.T) {
 
 			// Check that each of the lookups behaves as expected
 			for i, lu := range tt.lookups {
-				got, ok := ext.conn25.client.lookupTransitIPsByConnKey(lu.connKey)
+				got, ok := ext.conn25.client.lookupTransitIPsByConnID(lu.connID)
 				if ok != lu.expectedOk {
 					t.Fatalf("unexpected ok result at index %d wanted %v, got %v", i, lu.expectedOk, ok)
 				}
-				slices.SortFunc(got, func(a, b netip.Prefix) int { return a.Compare(b) })
 				if diff := cmp.Diff(lu.expectedIPs, got, cmpopts.EquateComparable(netip.Prefix{})); diff != "" {
 					t.Fatalf("transit IPs mismatch at index %d, (-want +got):\n%s", i, diff)
 				}
@@ -3187,8 +3283,8 @@ func TestHandleAddressAssignmentStoresTransitIPs(t *testing.T) {
 	}
 }
 
-func TestClientTransitIPForMagicIP(t *testing.T) {
-	sn := makeSelfNode(t, []appctype.Conn25Attr{{Name: "app1"}}, appctype.Conn25PoolsAttr{
+func TestClientPrepareNewFlowForMagicIPResolution(t *testing.T) {
+	sn := makeSelfNode(t, []appctype.AppConnectorAttr{{Name: "app1", Mode: appctype.MagicIP}}, appctype.Conn25PoolsAttr{
 		V4MagicIPPool: []netipx.IPRange{v4RangeFrom("0", "10")}, // 100.64.0.0 - 100.64.0.10
 		V6MagicIPPool: []netipx.IPRange{v6RangeFrom("0", "10")},
 	}, []string{})
@@ -3206,74 +3302,141 @@ func TestClientTransitIPForMagicIP(t *testing.T) {
 	v6NonMip := netip.MustParseAddr("fd7a:115c:a1e0:a99c:11::")
 	v6Dst := netip.MustParseAddr("::1")
 
+	// connector is the connector both assignments below are made against.
+	// otherConnector stands in for a different connector, to check that a
+	// Transit IP registered against the wrong peer doesn't count as routable.
+	connector := (&tailcfg.Node{
+		ID:       tailcfg.NodeID(99),
+		Hostinfo: (&tailcfg.Hostinfo{AppConnector: opt.NewBool(true)}).View(),
+		Key:      key.NodePublicFromRaw32(mem.B([]byte{0: 0xff, 31: 0x01})),
+	}).View()
+	otherConnector := (&tailcfg.Node{
+		ID:       tailcfg.NodeID(98),
+		Hostinfo: (&tailcfg.Hostinfo{AppConnector: opt.NewBool(true)}).View(),
+		Key:      key.NodePublicFromRaw32(mem.B([]byte{0: 0xff, 31: 0x02})),
+	}).View()
+
 	for _, tt := range []struct {
-		name    string
-		mip     netip.Addr
-		wantTip netip.Addr
-		wantErr error
+		name string
+		mip  netip.Addr
+		// registerWith is the connector the assignments are registered against, as [client.addTransitIPForConnector]
+		// would once the connector had acknowledged them.
+		registerWith tailcfg.NodeView
+		wantTip      netip.Addr
+		wantOk       bool
+		wantErr      error
 	}{
 		{
-			name:    "not-a-magic-ip",
-			mip:     nonMip,
-			wantTip: netip.Addr{},
-			wantErr: nil,
+			name:         "not-a-magic-ip",
+			mip:          nonMip,
+			registerWith: connector,
+			wantTip:      netip.Addr{},
+			wantErr:      nil,
 		},
 		{
-			name:    "unmapped-magic-ip",
-			mip:     unmappedMip,
-			wantTip: netip.Addr{},
-			wantErr: ErrUnmappedMagicIP,
+			name:         "unmapped-magic-ip",
+			mip:          unmappedMip,
+			registerWith: connector,
+			wantTip:      netip.Addr{},
+			wantErr:      ErrUnmappedMagicIP,
 		},
 		{
-			name:    "mapped-magic-ip",
+			name:         "mapped-magic-ip",
+			mip:          mappedMip,
+			registerWith: connector,
+			wantTip:      mappedTip,
+			wantOk:       true,
+			wantErr:      nil,
+		},
+		{
+			name:    "mapped-magic-ip-not-registered",
 			mip:     mappedMip,
-			wantTip: mappedTip,
-			wantErr: nil,
-		},
-		{
-			name:    "v6-not-magic",
-			mip:     v6NonMip,
 			wantTip: netip.Addr{},
-			wantErr: nil,
+			wantErr: ErrTransitIPNotRoutable,
 		},
 		{
-			name:    "v6-unmapped-magic-ip",
-			mip:     v6UnmappedMip,
-			wantTip: netip.Addr{},
-			wantErr: ErrUnmappedMagicIP,
+			name:         "mapped-magic-ip-registered-with-other-connector",
+			mip:          mappedMip,
+			registerWith: otherConnector,
+			wantTip:      netip.Addr{},
+			wantErr:      ErrTransitIPNotRoutable,
 		},
 		{
-			name:    "v6-mapped-magic-ip",
+			name:         "v6-not-magic",
+			mip:          v6NonMip,
+			registerWith: connector,
+			wantTip:      netip.Addr{},
+			wantErr:      nil,
+		},
+		{
+			name:         "v6-unmapped-magic-ip",
+			mip:          v6UnmappedMip,
+			registerWith: connector,
+			wantTip:      netip.Addr{},
+			wantErr:      ErrUnmappedMagicIP,
+		},
+		{
+			name:         "v6-mapped-magic-ip",
+			mip:          v6MappedMip,
+			registerWith: connector,
+			wantTip:      v6MappedTip,
+			wantOk:       true,
+			wantErr:      nil,
+		},
+		{
+			name:    "v6-mapped-magic-ip-not-registered",
 			mip:     v6MappedMip,
-			wantTip: v6MappedTip,
-			wantErr: nil,
+			wantTip: netip.Addr{},
+			wantErr: ErrTransitIPNotRoutable,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c := newConn25(t.Logf)
 			c.reconfig(cfg)
 
-			if err := c.client.assignments.insert(&addrs{
-				magic: mappedMip,
-				connectorAddr: connectorAddr{
-					transit: mappedTip,
+			assignments := []*addrs{
+				{
+					magic: mappedMip,
+					connectorAddr: connectorAddr{
+						transit: mappedTip,
+						node:    connector,
+					},
+					dst:        dst,
+					generation: c.client.currentGeneration(),
 				},
-				dst: dst,
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if err := c.client.assignments.insert(&addrs{
-				magic: v6MappedMip,
-				connectorAddr: connectorAddr{
-					transit: v6MappedTip,
+				{
+					magic: v6MappedMip,
+					connectorAddr: connectorAddr{
+						transit: v6MappedTip,
+						node:    connector,
+					},
+					dst:        v6Dst,
+					generation: c.client.currentGeneration(),
 				},
-				dst: v6Dst,
-			}); err != nil {
-				t.Fatal(err)
 			}
-			tip, err := c.ClientTransitIPForMagicIP(tt.mip)
-			if tip != tt.wantTip {
+			for _, as := range assignments {
+				if err := c.client.assignments.insert(as); err != nil {
+					t.Fatal(err)
+				}
+				if !tt.registerWith.Valid() {
+					continue
+				}
+				forConnector := *as
+				forConnector.connectorAddr.node = tt.registerWith
+				if err := c.client.addTransitIPForConnector(forConnector); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			ref, ok, err := c.ClientPrepareNewFlowForMagicIP(tt.mip)
+			if ok {
+				defer ref.Release()
+			}
+			if tip := ref.TransitIP(); tip != tt.wantTip {
 				t.Fatalf("checking transit ip: want %v, got %v", tt.wantTip, tip)
+			}
+			if ok != tt.wantOk {
+				t.Fatalf("checking ok: want %v, got %v", tt.wantOk, ok)
 			}
 			if err != tt.wantErr {
 				t.Fatalf("checking error: want %v, got %v", tt.wantErr, err)
@@ -3283,7 +3446,7 @@ func TestClientTransitIPForMagicIP(t *testing.T) {
 }
 
 func TestConnectorRealIPForTransitIPConnection(t *testing.T) {
-	sn := makeSelfNode(t, []appctype.Conn25Attr{{Name: "app1"}}, appctype.Conn25PoolsAttr{
+	sn := makeSelfNode(t, []appctype.AppConnectorAttr{{Name: "app1", Mode: appctype.MagicIP}}, appctype.Conn25PoolsAttr{
 		V4TransitIPPool: []netipx.IPRange{v4RangeFrom("40", "50")}, // 100.64.0.40 - 100.64.0.50
 	}, []string{})
 	cfg := mustConfig(t, sn)
@@ -3355,10 +3518,11 @@ func TestConnectorRealIPForTransitIPConnection(t *testing.T) {
 }
 
 func TestGetMagicRange(t *testing.T) {
-	sn := makeSelfNode(t, []appctype.Conn25Attr{{
+	sn := makeSelfNode(t, []appctype.AppConnectorAttr{{
 		Name:       "app1",
 		Connectors: []string{"tag:woo"},
 		Domains:    []string{"example.com"},
+		Mode:       appctype.MagicIP,
 	}}, appctype.Conn25PoolsAttr{
 		V4MagicIPPool: []netipx.IPRange{netipx.IPRangeFrom(netip.MustParseAddr("0.0.0.1"), netip.MustParseAddr("0.0.0.3"))},
 		V6MagicIPPool: []netipx.IPRange{netipx.IPRangeFrom(netip.MustParseAddr("::1"), netip.MustParseAddr("::3"))},
@@ -3405,10 +3569,11 @@ func TestGetMagicRange(t *testing.T) {
 }
 
 func TestPickConnector(t *testing.T) {
-	exampleApp := appctype.Conn25Attr{
+	exampleApp := appctype.AppConnectorAttr{
 		Name:       "example",
 		Connectors: []string{"tag:example"},
 		Domains:    []string{"example.com"},
+		Mode:       appctype.MagicIP,
 	}
 
 	nvWithConnectorSet := func(id tailcfg.NodeID, isConnector bool, tags ...string) tailcfg.NodeView {
@@ -3439,18 +3604,27 @@ func TestPickConnector(t *testing.T) {
 		return nvWithConnectorSet(id, true, tags...)
 	}
 
+	makeReport := func(ids ...tailcfg.NodeID) *routecheck.Report {
+		rp := &routecheck.Report{Reachable: routecheck.NodeSet{}}
+		for _, id := range ids {
+			rp.Reachable[id] = routecheck.Node{ID: id}
+		}
+		return rp
+	}
+
 	self := (&tailcfg.Node{ID: 100}).View()
 
 	for _, tt := range []struct {
 		name       string
 		candidates []tailcfg.NodeView
-		app        appctype.Conn25Attr
+		app        appctype.AppConnectorAttr
+		report     ipnlocal.RouteCheckReport
 		want       []tailcfg.NodeView
 	}{
 		{
 			name:       "empty-everything",
 			candidates: []tailcfg.NodeView{},
-			app:        appctype.Conn25Attr{},
+			app:        appctype.AppConnectorAttr{},
 			want:       nil,
 		},
 		{
@@ -3462,7 +3636,7 @@ func TestPickConnector(t *testing.T) {
 		{
 			name:       "empty-app",
 			candidates: []tailcfg.NodeView{nv(1, "tag:example")},
-			app:        appctype.Conn25Attr{},
+			app:        appctype.AppConnectorAttr{},
 			want:       nil,
 		},
 		{
@@ -3515,10 +3689,11 @@ func TestPickConnector(t *testing.T) {
 		{
 			name:       "multi-matches",
 			candidates: []tailcfg.NodeView{nv(1, "tag:woo", "tag:hoo"), nv(2, "tag:woo", "tag:example"), nv(3, "tag:example1", "tag:example")},
-			app: appctype.Conn25Attr{
+			app: appctype.AppConnectorAttr{
 				Name:       "example2",
 				Connectors: []string{"tag:example1", "tag:example"},
 				Domains:    []string{"example.com"},
+				Mode:       appctype.MagicIP,
 			},
 			want: []tailcfg.NodeView{nv(2, "tag:woo", "tag:example"), nv(3, "tag:example1", "tag:example")},
 		},
@@ -3537,10 +3712,11 @@ func TestPickConnector(t *testing.T) {
 				nvWithConnectorSet(9, false),
 				nvWithConnectorSet(10, false),
 			},
-			app: appctype.Conn25Attr{
+			app: appctype.AppConnectorAttr{
 				Name:       "example2",
 				Connectors: []string{"tag:example1", "tag:example", "tag:example2"},
 				Domains:    []string{"example.com"},
+				Mode:       appctype.MagicIP,
 			},
 			want: []tailcfg.NodeView{
 				nv(1, "tag:example1", "tag:example"),
@@ -3554,9 +3730,37 @@ func TestPickConnector(t *testing.T) {
 			app:        exampleApp,
 			want:       []tailcfg.NodeView{nv(2, "tag:example")},
 		},
+		{
+			name:       "report-replaces-online",
+			candidates: []tailcfg.NodeView{nv(1, "tag:example"), nvWithOnlineSet(2, false, "tag:example")},
+			app:        exampleApp,
+			report:     makeReport(2),
+			want:       []tailcfg.NodeView{nvWithOnlineSet(2, false, "tag:example")},
+		},
+		{
+			name:       "report-drops-online-not-in-report",
+			candidates: []tailcfg.NodeView{nv(1, "tag:example"), nv(2, "tag:example")},
+			app:        exampleApp,
+			report:     makeReport(1),
+			want:       []tailcfg.NodeView{nv(1, "tag:example")},
+		},
+		{
+			name:       "report-empty-drops-all",
+			candidates: []tailcfg.NodeView{nv(1, "tag:example"), nv(2, "tag:example")},
+			app:        exampleApp,
+			report:     makeReport(),
+			want:       nil,
+		},
+		{
+			name:       "report-multiple-reachable",
+			candidates: []tailcfg.NodeView{nv(2, "tag:example"), nvWithOnlineSet(1, false, "tag:example")},
+			app:        exampleApp,
+			report:     makeReport(1, 2),
+			want:       []tailcfg.NodeView{nvWithOnlineSet(1, false, "tag:example"), nv(2, "tag:example")},
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got := pickConnector(&testNodeBackend{self: self, peers: tt.candidates}, tt.app)
+			got := pickConnector(&testNodeBackend{self: self, peers: tt.candidates}, tt.app, tt.report)
 			if diff := cmp.Diff(tt.want, got); diff != "" {
 				t.Fatalf("PickConnectors (-want, +got):\n%s", diff)
 			}
@@ -3624,10 +3828,11 @@ func TestMakeNameChecker(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			app := appctype.Conn25Attr{
+			app := appctype.AppConnectorAttr{
 				Name:       "testApp",
 				Domains:    tt.domains,
 				Connectors: []string{"tag:connector"},
+				Mode:       appctype.MagicIP,
 			}
 
 			checker := makeNameChecker(app)
@@ -3681,20 +3886,23 @@ func (fakePeerAPIHandler) Logf(format string, a ...any) {
 func TestHandleHookReplyToDNSQueries(t *testing.T) {
 	t.Parallel()
 
-	exampleApp := appctype.Conn25Attr{
+	exampleApp := appctype.AppConnectorAttr{
 		Name:       "example",
 		Connectors: []string{"tag:example"},
 		Domains:    []string{"example.com", "*.example.com"},
+		Mode:       appctype.MagicIP,
 	}
-	exactApp := appctype.Conn25Attr{
+	exactApp := appctype.AppConnectorAttr{
 		Name:       "exact",
 		Connectors: []string{"tag:exact"},
 		Domains:    []string{"exact.example.net"},
+		Mode:       appctype.MagicIP,
 	}
-	wildcardApp := appctype.Conn25Attr{
+	wildcardApp := appctype.AppConnectorAttr{
 		Name:       "wildcard",
 		Connectors: []string{"tag:wildcard"},
 		Domains:    []string{"*.wildcard.example.net"},
+		Mode:       appctype.MagicIP,
 	}
 
 	exampleAppPeerCap := tailcfg.PeerCapMap{
@@ -3720,7 +3928,7 @@ func TestHandleHookReplyToDNSQueries(t *testing.T) {
 	tests := []struct {
 		name                 string
 		noAdvertiseConnector bool
-		apps                 []appctype.Conn25Attr
+		apps                 []appctype.AppConnectorAttr
 		tags                 []string
 		peerCap              tailcfg.PeerCapMap
 		noQueryString        bool
@@ -3730,7 +3938,7 @@ func TestHandleHookReplyToDNSQueries(t *testing.T) {
 	}{
 		{
 			name:              "normal",
-			apps:              []appctype.Conn25Attr{exampleApp},
+			apps:              []appctype.AppConnectorAttr{exampleApp},
 			tags:              []string{"tag:example"},
 			peerCap:           exampleAppPeerCap,
 			requestedApp:      "example",
@@ -3755,7 +3963,7 @@ func TestHandleHookReplyToDNSQueries(t *testing.T) {
 		},
 		{
 			name:              "exact",
-			apps:              []appctype.Conn25Attr{exactApp},
+			apps:              []appctype.AppConnectorAttr{exactApp},
 			tags:              []string{"tag:exact"},
 			peerCap:           exactAppPeerCap,
 			requestedApp:      "exact",
@@ -3771,7 +3979,7 @@ func TestHandleHookReplyToDNSQueries(t *testing.T) {
 		},
 		{
 			name:              "wildcard",
-			apps:              []appctype.Conn25Attr{wildcardApp},
+			apps:              []appctype.AppConnectorAttr{wildcardApp},
 			tags:              []string{"tag:wildcard"},
 			peerCap:           wildcardAppPeerCap,
 			requestedApp:      "wildcard",
@@ -3787,7 +3995,7 @@ func TestHandleHookReplyToDNSQueries(t *testing.T) {
 		},
 		{
 			name:              "multi-example",
-			apps:              []appctype.Conn25Attr{exampleApp, exactApp, wildcardApp},
+			apps:              []appctype.AppConnectorAttr{exampleApp, exactApp, wildcardApp},
 			tags:              []string{"tag:example", "tag:exact", "tag:wildcard"},
 			peerCap:           allAppPeerCap,
 			requestedApp:      "example",
@@ -3804,7 +4012,7 @@ func TestHandleHookReplyToDNSQueries(t *testing.T) {
 		},
 		{
 			name:              "multi-exact",
-			apps:              []appctype.Conn25Attr{exampleApp, exactApp, wildcardApp},
+			apps:              []appctype.AppConnectorAttr{exampleApp, exactApp, wildcardApp},
 			tags:              []string{"tag:example", "tag:exact", "tag:wildcard"},
 			peerCap:           allAppPeerCap,
 			requestedApp:      "exact",
@@ -3820,7 +4028,7 @@ func TestHandleHookReplyToDNSQueries(t *testing.T) {
 		},
 		{
 			name:              "wildcard",
-			apps:              []appctype.Conn25Attr{exampleApp, exactApp, wildcardApp},
+			apps:              []appctype.AppConnectorAttr{exampleApp, exactApp, wildcardApp},
 			tags:              []string{"tag:example", "tag:exact", "tag:wildcard"},
 			peerCap:           allAppPeerCap,
 			requestedApp:      "wildcard",
@@ -3836,7 +4044,7 @@ func TestHandleHookReplyToDNSQueries(t *testing.T) {
 		},
 		{
 			name:              "restricted-grant",
-			apps:              []appctype.Conn25Attr{exampleApp},
+			apps:              []appctype.AppConnectorAttr{exampleApp},
 			tags:              []string{"tag:example"},
 			peerCap:           exampleAppPeerCapRestrictive,
 			requestedApp:      "example",
@@ -3854,7 +4062,7 @@ func TestHandleHookReplyToDNSQueries(t *testing.T) {
 		{
 			name:                 "not-advertised",
 			noAdvertiseConnector: true,
-			apps:                 []appctype.Conn25Attr{exampleApp},
+			apps:                 []appctype.AppConnectorAttr{exampleApp},
 			tags:                 []string{"tag:example"},
 			peerCap:              allAppPeerCap,
 			requestedApp:         "example",
@@ -3862,7 +4070,7 @@ func TestHandleHookReplyToDNSQueries(t *testing.T) {
 		},
 		{
 			name:              "no-apps",
-			apps:              []appctype.Conn25Attr{},
+			apps:              []appctype.AppConnectorAttr{},
 			tags:              []string{"tag:example"},
 			peerCap:           allAppPeerCap,
 			requestedApp:      "example",
@@ -3870,7 +4078,7 @@ func TestHandleHookReplyToDNSQueries(t *testing.T) {
 		},
 		{
 			name:              "not-connector-for-app",
-			apps:              []appctype.Conn25Attr{exampleApp, exactApp},
+			apps:              []appctype.AppConnectorAttr{exampleApp, exactApp},
 			tags:              []string{"tag:exact"},
 			peerCap:           allAppPeerCap,
 			requestedApp:      "example",
@@ -3878,7 +4086,7 @@ func TestHandleHookReplyToDNSQueries(t *testing.T) {
 		},
 		{
 			name:              "no-permission-for-app",
-			apps:              []appctype.Conn25Attr{exampleApp, exactApp},
+			apps:              []appctype.AppConnectorAttr{exampleApp, exactApp},
 			tags:              []string{"tag:example", "tag:exact"},
 			peerCap:           exampleAppPeerCap,
 			requestedApp:      "exact",
@@ -3886,7 +4094,7 @@ func TestHandleHookReplyToDNSQueries(t *testing.T) {
 		},
 		{
 			name:              "no-query-string",
-			apps:              []appctype.Conn25Attr{exampleApp},
+			apps:              []appctype.AppConnectorAttr{exampleApp},
 			tags:              []string{"tag:example"},
 			peerCap:           exampleAppPeerCap,
 			noQueryString:     true,
@@ -3944,6 +4152,142 @@ func TestHandleHookReplyToDNSQueries(t *testing.T) {
 // for the app domains in the self node's capabilities, and supplies none
 // before the self node is known, when this node is itself a connector, or
 // after a switch to a different node.
+func TestAppDNSRoutes(t *testing.T) {
+	app := func(name string, mode appctype.Mode, domains ...string) appctype.AppConnectorAttr {
+		return appctype.AppConnectorAttr{
+			Name:       name,
+			Domains:    domains,
+			Connectors: []string{"tag:" + name},
+			Mode:       mode,
+		}
+	}
+	resolver := func(appName string) []*dnstype.Resolver {
+		return []*dnstype.Resolver{{Addr: fmt.Sprintf("%s:%s", DNSAddrScheme, appName), UseWithExitNode: true}}
+	}
+
+	for _, tt := range []struct {
+		name string
+		apps []appctype.AppConnectorAttr
+		want map[string][]*dnstype.Resolver
+	}{
+		{
+			name: "no-apps", // an unconfigured config has no routes.
+		},
+		{
+			name: "only-subnet-apps", // no conn25 apps means unconfigured.
+			apps: []appctype.AppConnectorAttr{app("subnet-app", appctype.Subnet, "subnet.example.com")},
+		},
+		{
+			name: "single-app",
+			apps: []appctype.AppConnectorAttr{app("app1", appctype.MagicIP, "example.com")},
+			want: map[string][]*dnstype.Resolver{
+				"example.com": resolver("app1"),
+			},
+		},
+		{
+			name: "single-app-multi-domain",
+			apps: []appctype.AppConnectorAttr{app("app3", appctype.MagicIP, "woo.b.example.com", "hoo.b.example.com")},
+			want: map[string][]*dnstype.Resolver{
+				"woo.b.example.com": resolver("app3"),
+				"hoo.b.example.com": resolver("app3"),
+			},
+		},
+		{
+			name: "multi-app-no-overlap",
+			apps: []appctype.AppConnectorAttr{
+				app("app1", appctype.MagicIP, "example.com"),
+				app("app2", appctype.MagicIP, "a.example.com"),
+			},
+			want: map[string][]*dnstype.Resolver{
+				"example.com":   resolver("app1"),
+				"a.example.com": resolver("app2"),
+			},
+		},
+		{
+			name: "domain-collision-last-wins",
+			apps: []appctype.AppConnectorAttr{
+				app("app3", appctype.MagicIP, "woo.b.example.com", "hoo.b.example.com"),
+				app("app4", appctype.MagicIP, "woo.b.example.com", "c.example.com"),
+			},
+			want: map[string][]*dnstype.Resolver{
+				// app4 is listed last, so takes the shared domain.
+				"woo.b.example.com": resolver("app4"),
+				"hoo.b.example.com": resolver("app3"),
+				"c.example.com":     resolver("app4"),
+			},
+		},
+		{
+			name: "wildcard-collision-last-wins",
+			apps: []appctype.AppConnectorAttr{
+				app("app1", appctype.MagicIP, "*.example.com"),
+				app("app2", appctype.MagicIP, "*.example.com"),
+			},
+			want: map[string][]*dnstype.Resolver{
+				"example.com": resolver("app2"),
+			},
+		},
+		{
+			name: "exact-beats-wildcard",
+			apps: []appctype.AppConnectorAttr{
+				app("app1", appctype.MagicIP, "example.com"),
+				app("app2", appctype.MagicIP, "*.example.com"),
+			},
+			want: map[string][]*dnstype.Resolver{
+				// The exact app wins even though the wildcard app is listed last.
+				"example.com": resolver("app1"),
+			},
+		},
+		{
+			name: "wildcards-are-stripped-and-deduped",
+			apps: []appctype.AppConnectorAttr{app("app5", appctype.MagicIP, "*.example.com", "example.com")},
+			want: map[string][]*dnstype.Resolver{
+				// *.example.com and example.com should both normalize to example.com.
+				"example.com": resolver("app5"),
+			},
+		},
+		{
+			name: "domains-are-normalized-and-deduped",
+			apps: []appctype.AppConnectorAttr{app("app6", appctype.MagicIP, "*.Example.com", "EXAMPLE.com", "EXAMPLE.COM", "example.com.")},
+			want: map[string][]*dnstype.Resolver{
+				// All variants should normalize to example.com.
+				"example.com": resolver("app6"),
+			},
+		},
+		{
+			name: "sub-domains-and-top-domains-do-not-collide",
+			apps: []appctype.AppConnectorAttr{
+				app("app2", appctype.MagicIP, "a.example.com"),
+				app("app5", appctype.MagicIP, "*.example.com", "example.com"),
+			},
+			want: map[string][]*dnstype.Resolver{
+				// *.example.com normalizes to example.com; a.example.com remains distinct.
+				"a.example.com": resolver("app2"),
+				"example.com":   resolver("app5"),
+			},
+		},
+		{
+			name: "only-conn25-processed",
+			apps: []appctype.AppConnectorAttr{
+				app("app1", appctype.MagicIP, "example.com"),
+				app("subnet-app", appctype.Subnet, "subnet.example.com"),
+			},
+			want: map[string][]*dnstype.Resolver{
+				// The app that's a subnet router should not show up here,
+				// since we only deal with conn25 apps.
+				"example.com": resolver("app1"),
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := mustConfig(t, makeSelfNode(t, tt.apps, appctype.Conn25PoolsAttr{}, nil))
+			got := cfg.appDNSRoutes()
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Fatalf("appDNSRoutes (-want, +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestExtraDNSRoutesHook(t *testing.T) {
 	ext := &extension{
 		conn25:  newConn25(logger.Discard),
@@ -3963,10 +4307,11 @@ func TestExtraDNSRoutesHook(t *testing.T) {
 		t.Errorf("routes before self node known = %v, want nil", got)
 	}
 
-	selfNode := makeSelfNode(t, []appctype.Conn25Attr{{
+	selfNode := makeSelfNode(t, []appctype.AppConnectorAttr{{
 		Name:       "app1",
 		Connectors: []string{"tag:woo"},
 		Domains:    []string{"example.com", "*.wild.example.com"},
+		Mode:       appctype.MagicIP,
 	}}, appctype.Conn25PoolsAttr{}, nil)
 	ext.onSelfChange(selfNode)
 	ext.profileStateChange(ipn.LoginProfileView{}, testPrefsNotConnector, true)
@@ -3992,5 +4337,723 @@ func TestExtraDNSRoutesHook(t *testing.T) {
 	ext.profileStateChange(ipn.LoginProfileView{}, testPrefsNotConnector, false)
 	if got := hook(); got != nil {
 		t.Errorf("routes after switching node = %v, want nil", got)
+	}
+}
+
+func TestValidateAndGetQuestion(t *testing.T) {
+	aQuestion := dnsmessage.Question{
+		Name:  dnsmessage.MustNewName("example.com."),
+		Type:  dnsmessage.TypeA,
+		Class: dnsmessage.ClassINET,
+	}
+	httpsQuestion := dnsmessage.Question{
+		Name:  dnsmessage.MustNewName("example.com."),
+		Type:  dnsmessage.TypeHTTPS,
+		Class: dnsmessage.ClassINET,
+	}
+	for _, tt := range []struct {
+		name      string
+		questions []dnsmessage.Question
+		want      dnsmessage.Question
+		wantOK    bool
+	}{
+		{
+			name:      "zero-questions",
+			questions: nil,
+			wantOK:    false,
+		},
+		{
+			name:      "two-questions",
+			questions: []dnsmessage.Question{aQuestion, aQuestion},
+			wantOK:    false,
+		},
+		{
+			name: "non-inet-class",
+			questions: []dnsmessage.Question{{
+				Name:  dnsmessage.MustNewName("example.com."),
+				Type:  dnsmessage.TypeA,
+				Class: dnsmessage.ClassCHAOS,
+			}},
+			wantOK: false,
+		},
+		{
+			name: "pass-through-type-mx",
+			questions: []dnsmessage.Question{{
+				Name:  dnsmessage.MustNewName("example.com."),
+				Type:  dnsmessage.TypeMX,
+				Class: dnsmessage.ClassINET,
+			}},
+			wantOK: false,
+		},
+		{
+			name: "pass-through-type-naptr",
+			questions: []dnsmessage.Question{{
+				Name:  dnsmessage.MustNewName("example.com."),
+				Type:  dnsmessage.Type(35), // NAPTR
+				Class: dnsmessage.ClassINET,
+			}},
+			wantOK: false,
+		},
+		{
+			name:      "single-a-question",
+			questions: []dnsmessage.Question{aQuestion},
+			want:      aQuestion,
+			wantOK:    true,
+		},
+		{
+			name:      "single-https-question",
+			questions: []dnsmessage.Question{httpsQuestion},
+			want:      httpsQuestion,
+			wantOK:    true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := validateAndGetQuestion(tt.questions)
+			if ok != tt.wantOK {
+				t.Fatalf("ok = %v, want %v", ok, tt.wantOK)
+			}
+			if !ok {
+				return
+			}
+			if got != tt.want {
+				t.Errorf("question = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseQuestion(t *testing.T) {
+	name := dnsmessage.MustNewName("example.com.")
+	validA := makeDNSResponse(t, "example.com.", []*dnsmessage.AResource{
+		{A: netip.MustParseAddr("1.2.3.4").As4()},
+	}).Bs
+
+	// A response carrying two questions, which validateAndGetQuestion rejects:
+	// parseQuestion should report "not interested" (ok=false) without an error.
+	twoQuestions := makeDNSResponseForSections(t, []dnsmessage.Question{
+		{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET},
+		{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET},
+	}, nil, nil).Bs
+
+	// A single question of a pass-through type is also "not interested".
+	passThrough := makeDNSResponseForSections(t, []dnsmessage.Question{
+		{Name: name, Type: dnsmessage.TypeMX, Class: dnsmessage.ClassINET},
+	}, nil, nil).Bs
+
+	t.Run("unparseable", func(t *testing.T) {
+		parser, ok := parseQuestion([]byte{1, 2, 3, 4})
+		if ok {
+			t.Errorf("ok = true, want false")
+		}
+		if parser != nil {
+			t.Errorf("parser = %v, want nil", parser)
+		}
+	})
+
+	t.Run("valid-a-response", func(t *testing.T) {
+		parser, ok := parseQuestion(validA)
+		if !ok {
+			t.Fatalf("ok=%v, want ok=true", ok)
+		}
+		if parser.p == nil {
+			t.Error("parser.p is nil, want a parser positioned at the answers")
+		}
+		if parser.question.Type != dnsmessage.TypeA {
+			t.Errorf("question.Type = %v, want A", parser.question.Type)
+		}
+		if got, want := parser.queriedDomain, dnsname.FQDN("example.com."); got != want {
+			t.Errorf("queriedDomain = %q, want %q", got, want)
+		}
+		if !parser.hdr.Response {
+			t.Error("hdr.Response = false, want true")
+		}
+		if _, err := parser.p.AnswerHeader(); err != nil {
+			t.Errorf("AnswerHeader after parseQuestion: %v, want the first answer", err)
+		}
+	})
+
+	t.Run("two-questions-not-interested", func(t *testing.T) {
+		parser, ok := parseQuestion(twoQuestions)
+		if ok {
+			t.Errorf("ok = true, want false")
+		}
+		if parser != nil {
+			t.Errorf("parser = %v, want nil", parser)
+		}
+	})
+
+	t.Run("pass-through-type-not-interested", func(t *testing.T) {
+		parser, ok := parseQuestion(passThrough)
+		if ok {
+			t.Errorf("ok = true, want false")
+		}
+		if parser != nil {
+			t.Errorf("parser = %v, want nil", parser)
+		}
+	})
+}
+
+func TestMatchToApp(t *testing.T) {
+	sn := makeSelfNode(
+		t,
+		[]appctype.AppConnectorAttr{
+			{Name: "one", Domains: []string{"*.example.com", "example.com"}, Connectors: []string{"tag:one"}, Mode: appctype.MagicIP},
+			{Name: "two", Domains: []string{"sub.example.com", "example.com"}, Connectors: []string{"tag:two"}, Mode: appctype.MagicIP},
+			{Name: "self-routed", Domains: []string{"*.wildcard.com"}, Connectors: []string{"tag:self-routed"}, Mode: appctype.MagicIP},
+		},
+		appctype.Conn25PoolsAttr{},
+		[]string{"tag:self-routed"},
+	)
+	cfg := mustConfig(t, sn)
+
+	for _, tt := range []struct {
+		name                    string
+		queriedDomain           dnsname.FQDN
+		prefsAdvertiseConnector bool
+		wantOK                  bool
+		wantAppName             string
+	}{
+		{
+			name:          "matches-first-app",
+			queriedDomain: "example.com.",
+			wantOK:        true,
+			wantAppName:   "one",
+		},
+		{
+			name:          "no-matching-app",
+			queriedDomain: "nomatch.com.",
+			wantOK:        false,
+		},
+		{
+			name:          "empty-domain",
+			queriedDomain: "",
+			wantOK:        false,
+		},
+		{
+			name:                    "self-routed-suppressed-when-advertising",
+			queriedDomain:           "sub.wildcard.com.",
+			prefsAdvertiseConnector: true,
+			wantOK:                  false,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			appName, ok := matchToApp(tt.queriedDomain, cfg, tt.prefsAdvertiseConnector)
+			if ok != tt.wantOK {
+				t.Fatalf("ok = %v, want %v", ok, tt.wantOK)
+			}
+			if ok && appName != tt.wantAppName {
+				t.Errorf("appName = %q, want %q", appName, tt.wantAppName)
+			}
+			if !ok && appName != "" {
+				t.Errorf("appName = %q, want empty on no match", appName)
+			}
+		})
+	}
+}
+
+func resolveAnswersFor(t *testing.T, resp *resolver.Response) ([]addrTTL, error) {
+	t.Helper()
+	parser, ok := parseQuestion(resp.Bs)
+	if !ok {
+		t.Fatalf("parseQuestion: ok=%v, want a usable parser", ok)
+	}
+	return parser.resolveAnswers()
+}
+
+func cnameResource(t *testing.T, name, target string) dnsmessage.Resource {
+	t.Helper()
+	return dnsmessage.Resource{
+		Header: dnsmessage.ResourceHeader{
+			Name:  dnsmessage.MustNewName(name),
+			Type:  dnsmessage.TypeCNAME,
+			Class: dnsmessage.ClassINET,
+		},
+		Body: &dnsmessage.CNAMEResource{CNAME: dnsmessage.MustNewName(target)},
+	}
+}
+
+func aResource(t *testing.T, name, addr string, ttl uint32) dnsmessage.Resource {
+	t.Helper()
+	return dnsmessage.Resource{
+		Header: dnsmessage.ResourceHeader{
+			Name:  dnsmessage.MustNewName(name),
+			Type:  dnsmessage.TypeA,
+			Class: dnsmessage.ClassINET,
+			TTL:   ttl,
+		},
+		Body: &dnsmessage.AResource{A: netip.MustParseAddr(addr).As4()},
+	}
+}
+
+var addrTTLOpts = []cmp.Option{
+	cmp.AllowUnexported(addrTTL{}),
+	cmpopts.EquateComparable(netip.Addr{}),
+	cmpopts.EquateEmpty(),
+}
+
+func TestResolveAnswers(t *testing.T) {
+	name := dnsmessage.MustNewName("example.com.")
+	aQuestion := []dnsmessage.Question{{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}}
+	aaaaQuestion := []dnsmessage.Question{{Name: name, Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET}}
+	httpsQuestion := []dnsmessage.Question{{Name: name, Type: dnsmessage.TypeHTTPS, Class: dnsmessage.ClassINET}}
+
+	for _, tt := range []struct {
+		name     string
+		question []dnsmessage.Question
+		answers  []dnsmessage.Resource
+		want     []addrTTL // nil means "expect no resolved answers"
+	}{
+		{
+			name:     "https-question-returns-empty",
+			question: httpsQuestion,
+		},
+		{
+			name:     "single-direct-a",
+			question: aQuestion,
+			answers:  []dnsmessage.Resource{aResource(t, "example.com.", "1.2.3.4", 42)},
+			want:     []addrTTL{{a: netip.MustParseAddr("1.2.3.4"), ttl: 42}},
+		},
+		{
+			name:     "multiple-a-in-order",
+			question: aQuestion,
+			answers: []dnsmessage.Resource{
+				aResource(t, "example.com.", "1.2.3.4", 10),
+				aResource(t, "example.com.", "5.6.7.8", 20),
+			},
+			want: []addrTTL{
+				{a: netip.MustParseAddr("1.2.3.4"), ttl: 10},
+				{a: netip.MustParseAddr("5.6.7.8"), ttl: 20},
+			},
+		},
+		{
+			name:     "cname-chain-resolves",
+			question: aQuestion,
+			answers: []dnsmessage.Resource{
+				cnameResource(t, "example.com.", "a.example.com."),
+				cnameResource(t, "a.example.com.", "b.example.com."),
+				aResource(t, "b.example.com.", "1.2.3.4", 99),
+			},
+			want: []addrTTL{{a: netip.MustParseAddr("1.2.3.4"), ttl: 99}},
+		},
+		{
+			// a -> b -> a is a loop; the final A on an unreachable name is not
+			// in the chain from the queried domain and must be skipped (no hang).
+			name:     "cname-loop-skips-answer",
+			question: aQuestion,
+			answers: []dnsmessage.Resource{
+				cnameResource(t, "example.com.", "a.example.com."),
+				cnameResource(t, "a.example.com.", "b.example.com."),
+				cnameResource(t, "b.example.com.", "a.example.com."),
+				aResource(t, "unreachable.example.com.", "1.2.3.4", 1),
+			},
+		},
+		{
+			// An A answer to an AAAA question must be skipped.
+			name:     "type-mismatch-skipped",
+			question: aaaaQuestion,
+			answers:  []dnsmessage.Resource{aResource(t, "example.com.", "1.2.3.4", 1)},
+		},
+		{
+			// A mismatched answer is skipped, but a matching answer later in the
+			// section is still resolved.
+			name:     "type-mismatch-skipped-keeps-matching",
+			question: aQuestion,
+			answers: []dnsmessage.Resource{
+				{
+					Header: dnsmessage.ResourceHeader{Name: name, Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET},
+					Body:   &dnsmessage.AAAAResource{AAAA: netip.MustParseAddr("2606:4700::6812:1a78").As16()},
+				},
+				aResource(t, "example.com.", "5.6.7.8", 7),
+			},
+			want: []addrTTL{{a: netip.MustParseAddr("5.6.7.8"), ttl: 7}},
+		},
+		{
+			name:     "non-inet-class-answer-skipped",
+			question: aQuestion,
+			answers: []dnsmessage.Resource{
+				{
+					Header: dnsmessage.ResourceHeader{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassCHAOS},
+					Body:   &dnsmessage.AResource{A: netip.MustParseAddr("1.2.3.4").As4()},
+				},
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := makeDNSResponseForSections(t, tt.question, tt.answers, nil)
+			got, err := resolveAnswersFor(t, resp)
+			if err != nil {
+				t.Fatalf("resolveAnswers: %v", err)
+			}
+			if diff := cmp.Diff(tt.want, got, addrTTLOpts...); diff != "" {
+				t.Errorf("answers mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	t.Run("aaaa-4in6-skipped", func(t *testing.T) {
+		before := metricDNSResponseSkippedAAAA4In6.Value()
+		resp := makeV6DNSResponse(t, "example.com.", []*dnsmessage.AAAAResource{
+			{AAAA: netip.MustParseAddr("::ffff:1.2.3.4").As16()},
+			{AAAA: netip.MustParseAddr("2606:4700::6812:1a78").As16()},
+		})
+		got, err := resolveAnswersFor(t, resp)
+		if err != nil {
+			t.Fatalf("resolveAnswers: %v", err)
+		}
+		want := []addrTTL{{a: netip.MustParseAddr("2606:4700::6812:1a78"), ttl: 0}}
+		if diff := cmp.Diff(want, got, addrTTLOpts...); diff != "" {
+			t.Errorf("answers mismatch (-want +got):\n%s", diff)
+		}
+		if got, want := metricDNSResponseSkippedAAAA4In6.Value()-before, int64(1); got != want {
+			t.Errorf("metricDNSResponseSkippedAAAA4In6 delta = %d, want %d", got, want)
+		}
+	})
+
+	t.Run("truncated-answer-errors", func(t *testing.T) {
+		resp := makeDNSResponseForSections(t, aQuestion, []dnsmessage.Resource{
+			aResource(t, "example.com.", "1.2.3.4", 1),
+		}, nil)
+		parser, ok := parseQuestion(resp.Bs[:len(resp.Bs)-1])
+		if !ok {
+			t.Fatalf("parseQuestion: ok=%v", ok)
+		}
+		if _, err := parser.resolveAnswers(); err == nil {
+			t.Error("resolveAnswers err = nil, want a parse error so the caller servfails")
+		}
+	})
+}
+
+func TestMakeServFail(t *testing.T) {
+	t.Run("echoes-question-and-sets-servfail", func(t *testing.T) {
+		question := dnsmessage.Question{
+			Name:  dnsmessage.MustNewName("example.com."),
+			Type:  dnsmessage.TypeA,
+			Class: dnsmessage.ClassINET,
+		}
+		p := &dnsResponseParser{
+			hdr:      dnsmessage.Header{ID: 1234},
+			question: question,
+		}
+		bs := p.makeServFail(logger.Discard)
+		if len(bs) == 0 {
+			t.Fatal("makeServFail returned no bytes")
+		}
+
+		var parser dnsmessage.Parser
+		hdr, err := parser.Start(bs)
+		if err != nil {
+			t.Fatalf("parsing servfail: %v", err)
+		}
+		if !hdr.Response {
+			t.Error("hdr.Response = false, want true")
+		}
+		if !hdr.Authoritative {
+			t.Error("hdr.Authoritative = false, want true")
+		}
+		if hdr.RCode != dnsmessage.RCodeServerFailure {
+			t.Errorf("RCode = %v, want %v", hdr.RCode, dnsmessage.RCodeServerFailure)
+		}
+		questions, err := parser.AllQuestions()
+		if err != nil {
+			t.Fatalf("reading questions: %v", err)
+		}
+		if len(questions) != 1 {
+			t.Fatalf("got %d questions, want 1", len(questions))
+		}
+		if got := questions[0]; got.Name.String() != question.Name.String() ||
+			got.Type != question.Type || got.Class != question.Class {
+			t.Errorf("question = %+v, want %+v", got, question)
+		}
+		answers, err := parser.AllAnswers()
+		if err != nil {
+			t.Fatalf("reading answers: %v", err)
+		}
+		if len(answers) != 0 {
+			t.Errorf("got %d answers, want 0", len(answers))
+		}
+	})
+
+	t.Run("unencodable-question-returns-empty", func(t *testing.T) {
+		var logged bool
+		logf := func(string, ...any) { logged = true }
+		p := &dnsResponseParser{}
+		bs := p.makeServFail(logf)
+		if len(bs) != 0 {
+			t.Errorf("got %d bytes, want 0", len(bs))
+		}
+		if !logged {
+			t.Error("expected an error to be logged")
+		}
+	})
+}
+
+func mintTokenLines(t *testing.T, c *Conn25, peerCap tailcfg.PeerCapMap, appParam string, raw []byte) []string {
+	t.Helper()
+	fph := fakePeerAPIHandler{peerCaps: peerCap}
+	requestURL := "http://peerapi:1234/dns-query"
+	if appParam != "" {
+		requestURL = fmt.Sprintf("%s?app=%s", requestURL, url.QueryEscape(appParam))
+	}
+	r := must.Get(http.NewRequest("POST", requestURL, nil))
+	pr := &ipnlocal.PeerAPIDNSResponse{Raw: raw, Header: http.Header{}}
+	c.mintTokensForDNSResponse(fph, r, pr)
+	return pr.Header.Values(TokenHeader)
+}
+
+func decodeTokenLine(t *testing.T, line string) (netip.Addr, []byte) {
+	t.Helper()
+	addrStr, tokenStr, ok := strings.Cut(line, " ")
+	if !ok {
+		t.Fatalf("malformed token line %q", line)
+	}
+	addr, err := netip.ParseAddr(addrStr)
+	if err != nil {
+		t.Fatalf("parsing address in token line %q: %v", line, err)
+	}
+	token, err := base64.StdEncoding.DecodeString(tokenStr)
+	if err != nil {
+		t.Fatalf("decoding token in line %q: %v", line, err)
+	}
+	return addr, token
+}
+
+// assertMintedFor checks that lines contains exactly one verifiable TokenHeader
+// per address in wantAddrs (order-independent), each binding to app.
+func assertMintedFor(t *testing.T, c *Conn25, app string, lines []string, wantAddrs ...netip.Addr) {
+	t.Helper()
+	if len(lines) != len(wantAddrs) {
+		t.Fatalf("got %d token lines, want %d: %v", len(lines), len(wantAddrs), lines)
+	}
+	got := map[netip.Addr]bool{}
+	for _, line := range lines {
+		addr, token := decodeTokenLine(t, line)
+		if !c.connector.verifyToken(token, app, addr) {
+			t.Errorf("verifyToken(token, %q, %v) = false, want true", app, addr)
+		}
+		got[addr] = true
+	}
+	for _, want := range wantAddrs {
+		if !got[want] {
+			t.Errorf("no token minted for %v", want)
+		}
+	}
+}
+
+func TestMintTokensForDNSResponse(t *testing.T) {
+	const app = "app1"
+	app1 := appctype.AppConnectorAttr{
+		Name:       app,
+		Connectors: []string{"tag:woo"},
+		Domains:    []string{"example.com", "*.example.com"},
+		Mode:       appctype.MagicIP,
+	}
+	appCap := tailcfg.PeerCapMap{
+		peercap.Conn25Prefix.ToAttribute(app): []tailcfg.RawMessage{`"*"`},
+	}
+	aQuestion := []dnsmessage.Question{{Name: dnsmessage.MustNewName("example.com."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}}
+
+	newConfiguredConnector := func(t *testing.T) *Conn25 {
+		t.Helper()
+		c := newConn25(logger.Discard)
+		sn := makeSelfNode(t, []appctype.AppConnectorAttr{app1}, arbitraryPools, []string{"tag:woo"})
+		c.reconfig(mustConfig(t, sn))
+		c.prefsAdvertiseConnector.Store(true)
+		return c
+	}
+
+	v4 := netip.MustParseAddr("1.2.3.4")
+	v4b := netip.MustParseAddr("5.6.7.8")
+	v6 := netip.MustParseAddr("2606:4700::6812:1a78")
+
+	for _, tt := range []struct {
+		name      string
+		raw       []byte
+		wantAddrs []netip.Addr
+	}{
+		{
+			name:      "single-a",
+			raw:       makeDNSResponse(t, "example.com.", []*dnsmessage.AResource{{A: v4.As4()}}).Bs,
+			wantAddrs: []netip.Addr{v4},
+		},
+		{
+			name:      "multiple-a-one-token-each",
+			raw:       makeDNSResponse(t, "example.com.", []*dnsmessage.AResource{{A: v4.As4()}, {A: v4b.As4()}}).Bs,
+			wantAddrs: []netip.Addr{v4, v4b},
+		},
+		{
+			name:      "aaaa",
+			raw:       makeV6DNSResponse(t, "example.com.", []*dnsmessage.AAAAResource{{AAAA: v6.As16()}}).Bs,
+			wantAddrs: []netip.Addr{v6},
+		},
+		{
+			name: "cname-chain-mints-for-resolved-ip",
+			raw: makeDNSResponseForSections(t, aQuestion, []dnsmessage.Resource{
+				cnameResource(t, "example.com.", "a.example.com."),
+				aResource(t, "a.example.com.", v4.String(), 300),
+			}, nil).Bs,
+			wantAddrs: []netip.Addr{v4},
+		},
+		{
+			// The 4-in-6 answer is dropped; only the real v6 address gets a token.
+			name: "aaaa-4in6-skipped",
+			raw: makeV6DNSResponse(t, "example.com.", []*dnsmessage.AAAAResource{
+				{AAAA: netip.MustParseAddr("::ffff:1.2.3.4").As16()},
+				{AAAA: v6.As16()},
+			}).Bs,
+			wantAddrs: []netip.Addr{v6},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newConfiguredConnector(t)
+			lines := mintTokenLines(t, c, appCap, app, tt.raw)
+			assertMintedFor(t, c, app, lines, tt.wantAddrs...)
+		})
+	}
+
+	t.Run("token-binds-to-requested-app", func(t *testing.T) {
+		c := newConfiguredConnector(t)
+		raw := makeDNSResponse(t, "example.com.", []*dnsmessage.AResource{{A: v4.As4()}}).Bs
+		lines := mintTokenLines(t, c, appCap, app, raw)
+		if len(lines) != 1 {
+			t.Fatalf("got %d token lines, want 1: %v", len(lines), lines)
+		}
+		_, token := decodeTokenLine(t, lines[0])
+		if c.connector.verifyToken(token, "other-app", v4) {
+			t.Error("verifyToken with a different app = true, want false")
+		}
+	})
+
+	// Cases that must mint nothing. mutate, if set, is applied to the otherwise
+	// configured connector; peerCap and appParam default to the valid values.
+	validRaw := makeDNSResponse(t, "example.com.", []*dnsmessage.AResource{{A: v4.As4()}}).Bs
+	for _, tt := range []struct {
+		name     string
+		mutate   func(*Conn25)
+		peerCap  tailcfg.PeerCapMap
+		appParam string
+		raw      []byte
+	}{
+		{
+			name:     "source-not-allowed-when-not-connector",
+			mutate:   func(c *Conn25) { c.prefsAdvertiseConnector.Store(false) },
+			peerCap:  appCap,
+			appParam: app,
+			raw:      validRaw,
+		},
+		{
+			name:     "peer-lacks-app-capability",
+			peerCap:  tailcfg.PeerCapMap{},
+			appParam: app,
+			raw:      validRaw,
+		},
+		{
+			// Source is allowed (valid app + cap), but the queried domain is not
+			// one of the app's domains, so no token should be minted for it.
+			name:     "name-not-allowed",
+			peerCap:  appCap,
+			appParam: app,
+			raw:      makeDNSResponse(t, "notours.example.net.", []*dnsmessage.AResource{{A: v4.As4()}}).Bs,
+		},
+		{
+			// No app query param: handleHookReplyToDNSQueries rejects the source.
+			name:     "missing-app-param",
+			peerCap:  appCap,
+			appParam: "",
+			raw:      validRaw,
+		},
+		{
+			name:     "unparseable-response",
+			peerCap:  appCap,
+			appParam: app,
+			raw:      []byte{1, 2, 3, 4},
+		},
+		{
+			name:     "pass-through-question-type",
+			peerCap:  appCap,
+			appParam: app,
+			raw: makeDNSResponseForSections(t, []dnsmessage.Question{
+				{Name: dnsmessage.MustNewName("example.com."), Type: dnsmessage.TypeMX, Class: dnsmessage.ClassINET},
+			}, nil, nil).Bs,
+		},
+		{
+			// An A question with no answers resolves to nothing, so no tokens.
+			name:     "no-address-answers",
+			peerCap:  appCap,
+			appParam: app,
+			raw:      makeDNSResponseForSections(t, aQuestion, nil, nil).Bs,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newConfiguredConnector(t)
+			if tt.mutate != nil {
+				tt.mutate(c)
+			}
+			if lines := mintTokenLines(t, c, tt.peerCap, tt.appParam, tt.raw); len(lines) != 0 {
+				t.Errorf("got %d token lines, want 0: %v", len(lines), lines)
+			}
+		})
+	}
+}
+
+func TestHandleConnectorTransitIPRequestVerifiesToken(t *testing.T) {
+	const appName = "app"
+
+	peerV4 := netip.MustParseAddr("100.101.101.101")
+	peerNode := (&tailcfg.Node{ID: 1, Addresses: []netip.Prefix{netip.PrefixFrom(peerV4, 32)}}).View()
+	peerCap := tailcfg.PeerCapMap{
+		peercap.Conn25Prefix.ToAttribute(appName): []tailcfg.RawMessage{`"*"`},
+	}
+
+	transitIP := netip.MustParseAddr("169.254.0.1")
+
+	newConfigured := func() *Conn25 {
+		c := newConn25(logger.Discard)
+		c.reconfig(&config{
+			isConfigured: true,
+			appsByName: map[string]appctype.AppConnectorAttr{
+				appName: {Name: appName, Mode: appctype.MagicIP},
+			},
+			ipSets: ipSets{v4Transit: mustIPSetFromPrefix("169.254.0.0/24")},
+		})
+		return c
+	}
+
+	tests := []struct {
+		name  string
+		token string
+	}{
+		{
+			name:  "missing_token",
+			token: "",
+		},
+		{
+			name:  "bad_token",
+			token: "not a token",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newConfigured()
+			resp := c.handleConnectorTransitIPRequest(peerNode, peerCap, ConnectorTransitIPRequest{
+				TransitIPs: []TransitIPRequest{{
+					TransitIP:     transitIP,
+					DestinationIP: netip.MustParseAddr("1.2.3.4"),
+					App:           appName,
+					Token:         tt.token,
+				}},
+			})
+			if len(resp.TransitIPs) != 1 {
+				t.Fatalf("got %d responses, want 1", len(resp.TransitIPs))
+			}
+			if got := resp.TransitIPs[0].Code; got != InvalidDestinationIPToken {
+				t.Fatalf("code = %d, want %d", got, InvalidDestinationIPToken)
+			}
+
+			gotDst, ok := c.connector.realIPForTransitIPConnection(peerV4, transitIP)
+			if ok {
+				t.Errorf("rejected request left a mapping: %v", gotDst)
+			}
+		})
 	}
 }

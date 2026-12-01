@@ -21,7 +21,6 @@ import (
 	"testing/synctest"
 	"time"
 	"unicode"
-	"unsafe"
 
 	"github.com/gaissmai/bart"
 	"github.com/google/go-cmp/cmp"
@@ -38,7 +37,6 @@ import (
 	"tailscale.com/net/packet/checksum"
 	"tailscale.com/net/routemanager"
 	"tailscale.com/tstest"
-	"tailscale.com/tstime/mono"
 	"tailscale.com/types/ipproto"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
@@ -401,9 +399,9 @@ func TestFilter(t *testing.T) {
 				// data was actually filtered.
 				// If it stays zero, nothing made it through
 				// to the wrapped TUN.
-				tun.lastActivityAtomic.StoreAtomic(0)
+				tun.lastActivity.Store(0)
 				_, err = tun.Write([][]byte{tt.data}, 0)
-				filtered = tun.lastActivityAtomic.LoadAtomic() == 0
+				filtered = tun.lastActivity.Load() == 0
 			} else {
 				// chtun.Outbound is unbuffered, and won't be drained until the
 				// first Read call.
@@ -591,16 +589,6 @@ func BenchmarkWrite(b *testing.B) {
 			b.Errorf("err = %v; want nil", err)
 		}
 	}
-}
-
-func TestAtomic64Alignment(t *testing.T) {
-	off := unsafe.Offsetof(Wrapper{}.lastActivityAtomic)
-	if off%8 != 0 {
-		t.Errorf("offset %v not 8-byte aligned", off)
-	}
-
-	c := new(Wrapper)
-	c.lastActivityAtomic.StoreAtomic(mono.Now())
 }
 
 func TestPeerAPIBypass(t *testing.T) {
@@ -1099,7 +1087,7 @@ func TestInterceptOrdering(t *testing.T) {
 	numInboundIntercepts := uint8(3)
 
 	tun.PreFilterPacketInboundFromWireGuard = orderedFilterFn(1)
-	tun.PostFilterPacketInboundFromWireGuardAppConnector = orderedFilterFn(2)
+	tun.PostFilterPacketInboundFromWireGuardAppConnector.Store(orderedFilterFn(2))
 	tun.PostFilterPacketInboundFromWireGuard = ordereredGROFilterFn(3)
 
 	// Write the packet.
@@ -1118,7 +1106,7 @@ func TestInterceptOrdering(t *testing.T) {
 	seq = 0
 	tun.PreFilterPacketOutboundToWireGuardNetstackIntercept = ordereredGROFilterFn(1)
 	tun.PreFilterPacketOutboundToWireGuardEngineIntercept = orderedFilterFn(2)
-	tun.PreFilterPacketOutboundToWireGuardAppConnectorIntercept = orderedFilterFn(3)
+	tun.PreFilterPacketOutboundToWireGuardAppConnectorIntercept.Store(orderedFilterFn(3))
 	tun.PostFilterPacketOutboundToWireGuard = orderedFilterFn(4)
 
 	// Read the packet. chtun.Outbound is unbuffered, and won't be drained until
@@ -1143,7 +1131,7 @@ func TestInjectedReadCallsAppConnectorHook(t *testing.T) {
 
 	bus := eventbustest.NewBus(t)
 	_, tun := newFakeTUN(t.Logf, bus, false)
-	tun.PreFilterPacketOutboundToWireGuardAppConnectorIntercept = hook
+	tun.PreFilterPacketOutboundToWireGuardAppConnectorIntercept.Store(hook)
 	tun.Start()
 	defer tun.Close()
 
@@ -1163,6 +1151,47 @@ func TestInjectedReadCallsAppConnectorHook(t *testing.T) {
 	if !bytes.Equal(wantPkt, gotPkt) {
 		t.Errorf("packet mismatch\nwant:\t% x\ngot:\t% x", wantPkt, gotPkt)
 	}
+}
+
+// TestSetAppConnectorHooksWhileRunning verifies that the app connector
+// hooks can be installed while packets are flowing, as feature/conn25
+// does from LocalBackend.Start after the wireguard-go device is running.
+func TestSetAppConnectorHooksWhileRunning(t *testing.T) {
+	bus := eventbustest.NewBus(t)
+	chtun, tun := newChannelTUN(t.Logf, bus, true)
+	defer tun.Close()
+
+	const n = 10
+	go func() {
+		for range n {
+			chtun.Outbound <- udp4("1.2.3.4", "5.6.7.8", 98, 98)
+		}
+	}()
+	go func() {
+		for range n {
+			<-chtun.Inbound
+		}
+	}()
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		tun.ForTest().ReadN(t.Context(), n)
+	}()
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		for range n {
+			tun.Write([][]byte{udp4("5.6.7.8", "1.2.3.4", 89, 89)}, 0)
+		}
+	}()
+
+	accept := func(*packet.Parsed, *Wrapper) filter.Response { return filter.Accept }
+	tun.PreFilterPacketOutboundToWireGuardAppConnectorIntercept.Store(accept)
+	tun.PostFilterPacketInboundFromWireGuardAppConnector.Store(accept)
+	tun.OnUnmappedTransitIPMessage.Store(func(packet.TailscaleRejectedHeader) {})
+
+	<-readDone
+	<-writeDone
 }
 
 // Tests SetPeerRoutes's fast path: unchanged inputs (including the
